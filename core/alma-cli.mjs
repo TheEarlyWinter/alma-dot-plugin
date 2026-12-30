@@ -119,8 +119,31 @@ function safeModel(value) {
 }
 function newTaskId(prefix = 'task') { return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}` }
 
-export function createAlmaTools({ runner = createAlmaRunner(), watcher, context, maxReadChars = 16000 } = {}) {
+function parseNotifyReceipt(raw) {
+  const output = String(raw ?? '').trim()
+  let result
+  try { result = JSON.parse(output) } catch {}
+  const receipt = /\bNotice (added to|deduplicated in) thread \S+(?: \((?:existing )?message ([^)]+)\))?/i.exec(output)
+  const messageId = result?.message_id ?? result?.messageId ?? receipt?.[2]
+    ?? /\bmessage[_ ]?id\s*[:=]\s*([A-Za-z0-9._:-]+)/i.exec(output)?.[1]
+  return {
+    messageId: typeof messageId === 'string' && !['', 'null', 'undefined'].includes(messageId.trim()) ? messageId.trim() : null,
+    deduplicated: result?.deduplicated === true || receipt?.[1]?.toLowerCase() === 'deduplicated in'
+      || /\bdeduplicated\s*[:=]\s*true\b/i.test(output),
+  }
+}
+
+function notifyCliError(error) {
+  const output = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}`.trim() || (error?.cmd ? '' : error?.message ?? '')
+  if ([error?.code, error?.status, error?.statusCode].some((code) => Number(code) === 409) || /\b(?:409|busy)\b/i.test(output)) {
+    return new Error('Alma thread is busy (409). Wait for the current model run to finish, then retry the notice.')
+  }
+  return new Error('Alma CLI could not post the notice. Check that the target thread exists and Alma is reachable.')
+}
+
+export function createAlmaTools({ runner = createAlmaRunner(), watcher, context, store, resolveAuthorizedNotifyThread, maxReadChars = 16000 } = {}) {
   const taskStore = context?.storage?.local
+  const pendingNotices = new Map()
   async function saveTask(task) {
     if (watcher?.registerTask) await watcher.registerTask(task)
     else if (taskStore) {
@@ -198,6 +221,41 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       const id = newTaskId('thread')
       if (params.watch_completion !== false) await saveTask({ task_id: id, kind: 'thread', thread_id: resolvedThread || null, round: 1, status: 'watching', created_at: new Date().toISOString() })
       return { task_id: id, thread_id: resolvedThread || null, raw: result.stdout.trim() }
+    },
+    async alma_thread_notify(params = {}) {
+      let text = checkedText(params.text, 'text', { required: true, max: 8000 })
+      const noContext = params.no_context !== false
+      const key = params.idempotency_key
+      if (key !== undefined && (typeof key !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))) {
+        throw new TypeError('Invalid idempotency_key: expected 1–128 letters, digits, dots, underscores, colons or hyphens.')
+      }
+      if (!resolveAuthorizedNotifyThread) throw new Error('Notification thread authorization is not configured.')
+      const threadId = await resolveAuthorizedNotifyThread(params.thread_id)
+      const notice = { ok: true, thread_id: threadId, no_context: noContext, visible: true }
+      const deduplicatedNotice = (messageId) => ({ ...notice, message_id: messageId, deduplicated: true })
+      // Alma trims the assembled text after parsing flags, so a literal flag stays text.
+      if (text === '--no-context' || text === '--text') text += ' '
+      const args = ['thread', 'notify', threadId, ...(noContext ? ['--no-context'] : []), text]
+      const post = async () => {
+        if (key !== undefined) {
+          const cached = await store.findNotifyIdempotency(key, threadId)
+          if (cached) return deduplicatedNotice(cached.message_id)
+        }
+        let result
+        try { result = await runner(args) } catch (error) { throw notifyCliError(error) }
+        if (result?.code || result?.signal) throw notifyCliError(result)
+        const { messageId, deduplicated } = parseNotifyReceipt(result?.stdout)
+        if (key !== undefined) await store.recordNotifyIdempotency(key, threadId, messageId)
+        return { ...notice, message_id: messageId, deduplicated, delivery: 'alma_thread_sync' }
+      }
+      if (key === undefined) return post()
+      // Share a concurrent send to the same target without blocking unrelated state reads.
+      const pendingKey = `${threadId}:${key}`
+      const pending = pendingNotices.get(pendingKey)
+      if (pending) return deduplicatedNotice((await pending).message_id)
+      const operation = post()
+      pendingNotices.set(pendingKey, operation)
+      try { return await operation } finally { pendingNotices.delete(pendingKey) }
     },
     async alma_thread_read(params = {}) {
       const threadId = checkedText(params.thread_id, 'thread_id', { required: true, max: 100 })

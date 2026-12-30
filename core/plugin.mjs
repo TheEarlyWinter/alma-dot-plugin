@@ -18,6 +18,8 @@ export async function activate(context) {
     replyTimeoutSec: Number(await context.settings.get('replyTimeoutSec', 240)),
     pollIntervalMs: Number(await context.settings.get('pollIntervalMs', 5000)),
     instantAck: await context.settings.get('instantAck', true),
+    defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
+    allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
   }
   const server = await createDotServer({ ...config, context, watch: true })
   await server.listen()

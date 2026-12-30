@@ -61,6 +61,17 @@
           "default": true,
           "description": "Emit an immediate collapsible status update in streaming replies once the webhook reaches OpenAI."
         },
+        "defaultNotifyThreadId": {
+          "type": "string",
+          "default": "",
+          "description": "Default Alma thread for ChatGPT Dot notices when no thread_id is supplied."
+        },
+        "allowedNotifyThreadIds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Alma thread IDs explicitly allowed to receive ChatGPT Dot notices. The first is used if no default is configured."
+        },
         "enabled": {
           "type": "boolean",
           "default": true,

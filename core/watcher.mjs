@@ -79,6 +79,9 @@ export class CompletionWatcher {
   async start() {
     await this.store.init()
     if (this.context?.events?.on) {
+      this.#registerHook('chat.message.willSend', (input, output) => {
+        if (!this.#disposed && isDotContext(input, output)) return this.store.recordDotThread(extractThreadId(input, output))
+      })
       this.#registerHook('chat.message.didReceive', (input, output) => this.#onMessage(input, output))
       this.#registerHook('chat.subagent.didComplete', (input, output) => this.#onSubagentComplete(input, output))
     }
@@ -145,7 +148,9 @@ export class CompletionWatcher {
   }
 
   async #onMessage(input, output) {
-    if (this.#disposed || isDotContext(input, output) || !assistantFinal(input, output)) return
+    if (this.#disposed) return
+    if (isDotContext(input, output)) return this.store.recordDotThread(extractThreadId(input, output))
+    if (!assistantFinal(input, output)) return
     const threadId = extractThreadId(input, output)
     if (!threadId) return
     const tasks = await this.listTasks()

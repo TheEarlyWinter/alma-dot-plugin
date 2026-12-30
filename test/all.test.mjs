@@ -36,7 +36,7 @@ async function freePort() {
   await new Promise((resolve) => server.close(resolve))
   return port
 }
-async function startServer({ statePath, webhookTransport, callbackValidator, runner, context, watch = false, port = 0, baseUrl } = {}) {
+async function startServer({ statePath, webhookTransport, callbackValidator, runner, context, watch = false, port = 0, baseUrl, defaultNotifyThreadId, allowedNotifyThreadIds } = {}) {
   const actualPort = port === 0 ? await freePort() : port
   const localBaseUrl = baseUrl || `http://127.0.0.1:${actualPort}`
   const server = await createDotServer({
@@ -50,8 +50,19 @@ async function startServer({ statePath, webhookTransport, callbackValidator, run
     baseUrl: localBaseUrl,
     pollIntervalMs: 20,
     replyTimeoutSec: 5,
+    defaultNotifyThreadId,
+    allowedNotifyThreadIds,
   })
   await server.listen()
+  return server
+}
+async function startNotifyTestServer(t, options) {
+  const dir = await tempDir()
+  let server
+  t.after(async () => {
+    try { await server?.close() } finally { await cleanupDir(dir) }
+  })
+  server = await startServer({ ...options, statePath: path.join(dir, 'state.json') })
   return server
 }
 function fakeWebhookTransport(events, { mismatch = false, statuses = [] } = {}) {
@@ -567,6 +578,208 @@ test('latency telemetry records all stages without secrets, instant SSE ack uses
     assert.equal(typeof finished.first_mcp_ms, 'number')
     assert.equal(typeof finished.total_ms, 'number')
   } finally { await server.close(); await cleanupDir(dir) }
+})
+
+test('alma_thread_notify publishes the MCP contract and uses a shell-free argument vector', async (t) => {
+  const calls = []
+  const bound = 'test_notify_bound'
+  const allowed = 'test_notify_allowed'
+  const run = createAlmaRunner({
+    resolveCommand: () => ({ file: 'alma', prefix: [] }),
+    execFileImpl: async (file, args, options) => {
+      assert.equal(file, 'alma')
+      assert.equal(options.shell, false)
+      calls.push(args)
+      return { stdout: `✅ Notice added to thread ${args[2]} (message test_notice_message)\n` }
+    },
+  })
+  const server = await startNotifyTestServer(t, { runner: run, defaultNotifyThreadId: bound, allowedNotifyThreadIds: [allowed] })
+  const { token } = await seedClient(server, { subscription: false })
+  const { tools } = resultOf(await mcp(server, token, 'tools/list'))
+  const tool = tools.find(({ name }) => name === 'alma_thread_notify')
+  assert.match(tool.description, /Alma thread sync \(not OS push\)/)
+  assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: true, idempotentHint: false })
+  assert.deepEqual(tool.inputSchema, {
+    type: 'object',
+    properties: {
+      thread_id: { type: 'string' }, text: { type: 'string', minLength: 1, maxLength: 8000 },
+      no_context: { type: 'boolean', default: true }, idempotency_key: { type: 'string', maxLength: 128 },
+    },
+    required: ['text'], additionalProperties: false,
+  })
+  const init = resultOf(await mcp(server, token, 'initialize'))
+  assert.match(init.instructions, /alma_thread_notify for scheduled task results.*no new model reply or OS lock-screen push/)
+
+  const text = 'Plan: $HOME; & | "quoted"\nDone'
+  const posted = await callTool(server, token, 'alma_thread_notify', { text: ` ${text} ` })
+  assert.deepEqual(posted, {
+    ok: true, thread_id: bound, message_id: 'test_notice_message', deduplicated: false,
+    no_context: true, visible: true, delivery: 'alma_thread_sync',
+  })
+  assert.equal((await callTool(server, token, 'alma_thread_notify', { thread_id: bound, text: 'explicit default' })).thread_id, bound)
+  assert.equal((await callTool(server, token, 'alma_thread_notify', { thread_id: allowed, text: 'context', no_context: false })).no_context, false)
+  assert.deepEqual(calls, [
+    ['thread', 'notify', bound, '--no-context', text],
+    ['thread', 'notify', bound, '--no-context', 'explicit default'],
+    ['thread', 'notify', allowed, 'context'],
+  ])
+})
+
+test('alma_thread_notify authorizes watched tasks and Dot hooks without completing a task on willSend', async (t) => {
+  const hooks = new Map()
+  const events = []
+  const calls = []
+  const server = await startNotifyTestServer(t, {
+    watch: true,
+    context: { events: { on(name, fn) { hooks.set(name, fn); return () => hooks.delete(name) } } },
+    runner: async (args) => { calls.push(args); return { stdout: '' } },
+    webhookTransport: fakeWebhookTransport(events),
+  })
+  const { token } = await seedClient(server)
+  const notify = (args) => callTool(server, token, 'alma_thread_notify', { text: 'report', ...args })
+  const taskThread = 'test_notify_task_thread'
+  const knownThread = 'test_notify_known_thread'
+  const olderThread = 'test_notify_older_thread'
+  const dot = { providerId: 'plugin:alma-dot-plugin:chatgpt-dot' }
+  const finalMessage = { role: 'assistant', text: 'must not complete a task from willSend' }
+  await server.watcher.registerTask({ task_id: 'test_notify_watched', kind: 'thread', thread_id: taskThread })
+  await assert.rejects(notify({ thread_id: 'test_notify_unknown' }), /not authorized/)
+  await assert.rejects(notify({ thread_id: 'constructor' }), /not authorized/)
+  await assert.rejects(notify(), /Set defaultNotifyThreadId.*chat with ChatGPT Dot/)
+  assert.equal(calls.length, 0)
+  assert.equal((await notify({ thread_id: taskThread })).thread_id, taskThread)
+
+  const willSend = hooks.get('chat.message.willSend')
+  const didReceive = hooks.get('chat.message.didReceive')
+  await willSend({ threadId: 'test_notify_non_dot', providerId: 'other-provider', message: finalMessage }, {})
+  await willSend({ threadId: taskThread, providerId: 'other-provider', message: finalMessage }, {})
+  await willSend({ threadId: 'bad', ...dot }, {})
+  await willSend({ threadId: taskThread, ...dot, message: finalMessage }, {})
+  await didReceive({ threadId: olderThread, ...dot, message: finalMessage }, {})
+  await didReceive({ threadId: taskThread, ...dot, message: finalMessage }, {})
+  await willSend({ threadId: knownThread, ...dot }, {})
+  const known = await server.store.read((state) => state.knownDotThreads)
+  assert.deepEqual(Object.keys(known).sort(), [knownThread, olderThread, taskThread].sort())
+  assert.equal(known[knownThread].thread_id, knownThread)
+  assert.ok(Number.isFinite(known[knownThread].lastSeenAt))
+  assert.equal((await notify({ thread_id: knownThread })).thread_id, knownThread)
+  assert.equal((await notify()).thread_id, knownThread)
+  assert.equal((await server.watcher.listTasks('test_notify_watched'))[0].status, 'watching')
+  assert.deepEqual(events, [])
+
+  await server.store.transaction((state) => {
+    const now = Date.now()
+    state.knownDotThreads = Object.fromEntries(Array.from({ length: 64 }, (_, i) => {
+      const id = `test_known_${i}`
+      return [id, { thread_id: id, lastSeenAt: now - 1000 - i }]
+    }))
+  })
+  await willSend({ threadId: knownThread, ...dot }, {})
+  const persisted = await new StateStore(server.statePath).read((state) => state.knownDotThreads)
+  assert.equal(Object.keys(persisted).length, 64)
+  assert.ok(Object.hasOwn(persisted, knownThread))
+  assert.ok(Object.hasOwn(persisted, 'test_known_62'))
+  assert.ok(!Object.hasOwn(persisted, 'test_known_63'))
+})
+
+test('alma_thread_notify uses the first allowlisted thread and rejects malformed inputs before the runner', async (t) => {
+  const calls = []
+  const defaultAllowed = 'test_notify_first'
+  const server = await startNotifyTestServer(t, {
+    allowedNotifyThreadIds: [defaultAllowed, 'test_notify_second'],
+    runner: async (args) => { calls.push(args); return { stdout: '' } },
+  })
+  const notify = server.mcp.tools.alma_thread_notify
+  for (const text of ['', ' \t\n ', 'x'.repeat(8001), null, 123]) {
+    await assert.rejects(notify({ text }), /text/)
+  }
+  for (const thread_id of ['x', '', ' test_notify_first', 'x'.repeat(102), null, '--no-context']) {
+    await assert.rejects(notify({ text: 'report', thread_id }), /Invalid thread_id/)
+  }
+  for (const idempotency_key of ['', 'not a key', 'x'.repeat(129), null, 123]) {
+    await assert.rejects(notify({ text: 'report', idempotency_key }), /Invalid idempotency_key/)
+  }
+  assert.deepEqual(calls, [])
+  const maxText = 'x'.repeat(8000)
+  assert.equal((await notify({ text: ` ${maxText} ` })).thread_id, defaultAllowed)
+  assert.equal((await notify({ text: '--no-context', no_context: false })).message_id, null)
+  assert.deepEqual(calls, [
+    ['thread', 'notify', defaultAllowed, '--no-context', maxText],
+    ['thread', 'notify', defaultAllowed, '--no-context '],
+  ])
+})
+
+test('alma_thread_notify deduplicates concurrent and later calls and persists a bounded 24-hour cache', async (t) => {
+  const thread = 'test_notify_primary'
+  const other = 'test_notify_alternate'
+  const key = '__proto__'
+  const calls = []
+  const server = await startNotifyTestServer(t, {
+    defaultNotifyThreadId: thread,
+    allowedNotifyThreadIds: [other],
+    runner: async (args) => {
+      calls.push(args)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      return { stdout: JSON.stringify({ message_id: `test_message_${calls.length}` }) }
+    },
+  })
+  const notify = server.mcp.tools.alma_thread_notify
+  const params = { text: 'report', idempotency_key: key }
+  const [posted, concurrent] = await Promise.all([notify(params), notify(params)])
+  assert.equal(posted.deduplicated, false)
+  assert.equal(concurrent.deduplicated, true)
+  assert.deepEqual(await notify({ ...params, no_context: false }), {
+    ok: true, thread_id: thread, message_id: posted.message_id, deduplicated: true, no_context: false, visible: true,
+  })
+  assert.equal(calls.length, 1)
+  const reloaded = await new StateStore(server.statePath).read((state) => state.notifyIdempotency)
+  assert.ok(Object.hasOwn(reloaded, key))
+  assert.equal(reloaded[key].thread_id, thread)
+  assert.equal(reloaded[key].message_id, posted.message_id)
+
+  assert.equal((await notify({ ...params, thread_id: other })).deduplicated, false)
+  assert.equal(calls.length, 2)
+  await server.store.transaction((state) => {
+    const now = Date.now()
+    state.notifyIdempotency[key].createdAt = now - 24 * 60 * 60 * 1000
+    for (let i = 0; i < 200; i++) {
+      state.notifyIdempotency[`test_cache_${i}`] = { thread_id: other, message_id: 'test_message_seed', createdAt: now - i - 1000 }
+    }
+    state.notifyIdempotency.test_expired = { thread_id: other, message_id: 'test_message_expired', createdAt: now - 25 * 60 * 60 * 1000 }
+  })
+  assert.equal((await notify({ ...params, thread_id: other })).deduplicated, false)
+  assert.equal(calls.length, 3)
+  const cache = await server.store.read((state) => state.notifyIdempotency)
+  assert.equal(Object.keys(cache).length, 200)
+  assert.ok(Object.hasOwn(cache, 'test_cache_0'))
+  assert.ok(!Object.hasOwn(cache, 'test_cache_199'))
+  assert.ok(!Object.hasOwn(cache, 'test_expired'))
+})
+
+test('alma_thread_notify reports CLI busy without retrying or caching a failed send', async (t) => {
+  const thread = 'test_notify_busy'
+  let calls = 0
+  const server = await startNotifyTestServer(t, {
+    defaultNotifyThreadId: thread,
+    runner: async () => {
+      calls++
+      if (calls === 1) return { code: 1, stderr: '❌ Notify failed: HTTP 409 — still generating' }
+      if (calls === 2) throw new Error('thread busy')
+      return { stdout: `✅ Notice deduplicated in thread ${thread} (existing message test_existing_message)` }
+    },
+  })
+  const { token } = await seedClient(server, { subscription: false })
+  const notify = () => callTool(server, token, 'alma_thread_notify', { text: 'report', idempotency_key: 'test_busy_key' })
+  await assert.rejects(notify(), /busy \(409\).*retry/i)
+  assert.equal(calls, 1)
+  await assert.rejects(notify(), /busy \(409\).*retry/i)
+  assert.equal(calls, 2)
+  assert.deepEqual(await server.store.read((state) => state.notifyIdempotency), {})
+  assert.deepEqual(await notify(), {
+    ok: true, thread_id: thread, message_id: 'test_existing_message', deduplicated: true,
+    no_context: true, visible: true, delivery: 'alma_thread_sync',
+  })
+  assert.equal(calls, 3)
 })
 
 test('all tests clean their temporary directories', async () => {

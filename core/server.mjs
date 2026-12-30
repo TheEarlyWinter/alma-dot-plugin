@@ -2,7 +2,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { StateStore, defaultStatePath } from './state.mjs'
+import { StateStore, defaultStatePath, isNotifyThreadId, latestKnownDotThread } from './state.mjs'
 import { McpOAuthService } from './mcp-oauth.mjs'
 import { OpenAICompatServer } from './openai-compat.mjs'
 import { CompletionWatcher } from './watcher.mjs'
@@ -33,6 +33,8 @@ export async function createDotServer({
   replyTimeoutSec = 240,
   pollIntervalMs = 5000,
   instantAck = true,
+  defaultNotifyThreadId = '',
+  allowedNotifyThreadIds = [],
   latencyLogPath,
   telemetryEnabled = true,
   localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
@@ -76,7 +78,26 @@ export async function createDotServer({
     })
     await watcher.start()
   }
-  const almaTools = createAlmaTools({ runner, watcher, context })
+  const allowedThreads = Array.isArray(allowedNotifyThreadIds) ? [...allowedNotifyThreadIds] : []
+  async function resolveAuthorizedNotifyThread(requestedThreadId) {
+    if (requestedThreadId === undefined) {
+      const configured = defaultNotifyThreadId || allowedThreads[0]
+      if (configured !== undefined) {
+        if (!isNotifyThreadId(configured)) throw new Error('Configured notification thread ID is invalid. Check defaultNotifyThreadId and allowedNotifyThreadIds.')
+        return configured
+      }
+      const recent = await store.read((state) => latestKnownDotThread(state.knownDotThreads))
+      if (recent) return recent
+      throw new Error('No authorized default notification thread. Set defaultNotifyThreadId or allowedNotifyThreadIds, or chat with ChatGPT Dot in the target thread first.')
+    }
+    if (!isNotifyThreadId(requestedThreadId)) throw new TypeError('Invalid thread_id: expected 6–101 letters, digits, underscores or hyphens, starting with a letter or digit.')
+    if (requestedThreadId === defaultNotifyThreadId || allowedThreads.includes(requestedThreadId)) return requestedThreadId
+    const authorized = await store.read((state) => Object.hasOwn(state.knownDotThreads ?? {}, requestedThreadId)
+      || Object.values(state.tasks ?? {}).some((task) => task?.thread_id === requestedThreadId))
+    if (!authorized) throw new Error('Notification thread is not authorized. Configure the thread ID or chat with ChatGPT Dot in the target thread first.')
+    return requestedThreadId
+  }
+  const almaTools = createAlmaTools({ runner, watcher, context, store, resolveAuthorizedNotifyThread })
   mcp.setTools({
     ...almaTools,
     dot_read_inbox: async () => ({ pending: compat.readInbox() }),

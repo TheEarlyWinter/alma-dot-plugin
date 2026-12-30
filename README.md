@@ -5,7 +5,6 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#architecture)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933.svg)](#prerequisites)
-[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)
 
 Bring **ChatGPT Dot** directly into **[Alma](https://alma.now)** as a native OpenAI-compatible provider and dedicated personal bot — and let Dot dispatch, inspect, and auto-review local **Alma / Herdr** coding tasks — using **100% official OpenAI OAuth 2.1 + MCP Events (Standard Webhooks)**.
 
@@ -22,7 +21,7 @@ ChatGPT Dot is a persistent cloud agent with its own memory, cloud workspace, an
 | Capability | How it works |
 | --- | --- |
 | **Chat with Dot inside Alma** | Registers `plugin:alma-dot-plugin:chatgpt-dot:dot` as a native OpenAI-compatible model (and optional 1:1 personal bot). Sending a message pushes a signed `dot.event (kind=chat)` webhook to wake your cloud Dot; Dot streams progress via `dot_progress` and replies via `dot_reply`. |
-| **Orchestrate Alma / Herdr from Dot** | Exposes 8 local orchestration MCP tools so Dot can list models/workspaces, launch Herdr coding sessions or Alma threads on external models, inspect outputs, and request revisions — whether you talk to Dot in **Alma** or in **ChatGPT**. |
+| **Orchestrate Alma / Herdr from Dot** | Exposes 9 local orchestration MCP tools so Dot can list models/workspaces, launch Herdr coding sessions or Alma threads on external models, inspect outputs, request revisions, and post notices in authorized Alma threads — whether you talk to Dot in **Alma** or in **ChatGPT**. |
 | **Event-driven completion wakeup** | Watches registered Alma threads (`chat.message.didReceive` / `chat.subagent.didComplete`) and Herdr panes (`working -> done`), deduplicates by `(task_id, round)`, and pushes `dot.event (kind=task_completed)` to wake Dot for automated review with zero idle polling. |
 | **100% official OpenAI protocol** | Implements OAuth 2.1 (PKCE `S256`, Dynamic Client Registration, RFC 9207 `iss`, rotating refresh tokens), MCP `2025-06-18` over HTTP, and OpenAI MCP Events with Standard Webhooks (`HMAC-SHA256`) challenge verification. |
 | **Zero external dependencies** | Built purely on Node.js built-in modules (`node:http`, `node:https`, `node:crypto`, `node:dns`, `node:child_process`, `node:fs`). |
@@ -184,8 +183,11 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 | `alma_herdr_send` | No | Send follow-up instructions or revision requests to an existing Herdr pane. |
 | `alma_herdr_read` | Yes | Read the latest output lines from a Herdr pane (bounded to 1–500 lines). |
 | `alma_thread_dispatch` | No | Spawn a new Alma thread or continue an existing `thread_id` with optional completion watching. |
+| `alma_thread_notify` | No | Post a visible notice in an authorized Alma thread via Alma thread sync, not OS lock-screen push. Does not start a model run; `no_context` defaults to `true`. |
 | `alma_thread_read` | Yes | Read recent messages from an Alma thread (`--full`, bounded). |
 | `alma_task_status` | Yes | Inspect registered completion watches and deduplication status. |
+
+Set `no_context: false` only if the notice should be available on the next model turn. Posting a notice never starts a turn.
 
 ---
 
@@ -200,7 +202,11 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 | `replyTimeoutSec` | `240` | Maximum seconds Alma waits for Dot to call `dot_reply` on one turn. |
 | `pollIntervalMs` | `5000` | Herdr status poll interval (active **only** while watched Herdr tasks exist). |
 | `instantAck` | `true` | Emit an immediate collapsible `reasoning_content` status update in streaming replies once the webhook reaches OpenAI. |
+| `defaultNotifyThreadId` | `""` | Default authorized Alma thread when `alma_thread_notify` omits `thread_id`. |
+| `allowedNotifyThreadIds` | `[]` | Additional authorized thread IDs; the first is used when no default is configured. |
 | `enabled` | `true` | Enable or disable the local provider and completion watcher. |
+
+An explicit `thread_id` must match one of these settings, a recently used ChatGPT Dot thread, or a registered Alma task thread. If no `thread_id` or setting is supplied, use the most recently seen Dot thread; if none exists, chat with Dot in the target thread first. Reuse an `idempotency_key` on retries to suppress duplicate notices to the same thread while the key is cached (24 hours, up to 200 entries).
 
 ### Environment Variables (Optional Overrides)
 
@@ -220,7 +226,7 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 - **No shell injection**: Every `alma` CLI invocation uses `child_process.execFile` with explicit argument vectors and `shell: false`. On Windows, `.cmd` wrappers are parsed into direct `[executable, script]` invocations rather than falling back to `cmd.exe`.
 - **Token & secret hygiene**: OAuth access/refresh tokens are stored exclusively as SHA-256 hashes; `state.json` is written atomically with mode `0600`; task completion summaries redact Bearer tokens, webhook secrets, Slack tokens, and `key=value` credentials; `~/.config/alma-dot-plugin/latency.jsonl` records only allowlisted stage timings and IDs (never prompts, replies, or credentials).
 - **Anti-loop protection**: `CompletionWatcher` ignores events originating from the `chatgpt-dot` provider itself and deduplicates completion webhooks by `(task_id, round)`.
-- **Permissions**: The manifest declares `shell:execute` solely for invoking the `alma` CLI during Dot-initiated task orchestration.
+- **Permissions**: The manifest declares `shell:execute` solely for invoking the `alma` CLI for Dot-initiated orchestration and thread notices.
 
 ---
 
@@ -237,12 +243,12 @@ alma-dot-plugin/
 │   ├── mcp-oauth.mjs       # OAuth 2.1 (PKCE/DCR/RFC 9207) + MCP 2025-06-18 + MCP Events
 │   ├── openai-compat.mjs   # OpenAI-compatible SSE/JSON chat bridge & inbox/progress/reply queue
 │   ├── webhook.mjs         # Standard Webhooks HMAC-SHA256 signing, SSRF + Fake-IP validation, retries
-│   ├── alma-cli.mjs        # Safe execFile Alma/Herdr CLI resolver & 8 orchestration MCP tools
+│   ├── alma-cli.mjs        # Safe execFile Alma/Herdr CLI resolver & orchestration MCP tools
 │   ├── watcher.mjs         # Alma hook + bounded Herdr completion watcher with deduplication
 │   ├── telemetry.mjs       # Sanitized JSONL stage-latency logger (zero secrets/prompts)
 │   └── state.mjs           # Serialized atomic 0600 JSON persistence
 └── test/
-    └── all.test.mjs        # 11 offline end-to-end integration tests (Node built-in test runner)
+    └── all.test.mjs        # Offline tests (Node built-in test runner)
 ```
 
 ---
@@ -253,7 +259,7 @@ alma-dot-plugin/
 npm test
 ```
 
-All 10 test suites run completely offline with zero external dependencies, covering OAuth 2.1 persistence across restarts, PKCE/DCR/RFC 9207/CSP, MCP Events challenge & filter verification, webhook HMAC signing/Fake-IP/SSRF/410 removal, concurrent SSE streaming isolation, immediate webhook failure feedback, safe CLI argument vectors, Alma hook & Herdr completion watching, and full plugin activation/disposal.
+The tests run completely offline with zero external dependencies, covering authorized thread notifications and idempotency, OAuth 2.1 persistence across restarts, PKCE/DCR/RFC 9207/CSP, MCP Events challenge & filter verification, webhook HMAC signing/Fake-IP/SSRF/410 removal, concurrent SSE streaming isolation, immediate webhook failure feedback, safe CLI argument vectors, Alma hook & Herdr completion watching, and full plugin activation/disposal.
 
 ---
 
@@ -268,3 +274,5 @@ All 10 test suites run completely offline with zero external dependencies, cover
 ## License
 
 [MIT](./LICENSE)
+
+[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)

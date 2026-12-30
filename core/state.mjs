@@ -3,6 +3,30 @@ import path from 'node:path'
 import os from 'node:os'
 import { randomBytes } from 'node:crypto'
 
+const MAX_KNOWN_DOT_THREADS = 64
+const MAX_NOTIFY_IDEMPOTENCY = 200
+const NOTIFY_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
+
+export function isNotifyThreadId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{5,100}$/.test(value)
+}
+
+function timeMs(value) { return typeof value === 'number' ? value : Date.parse(value) }
+function keepRecent(entries, timeField, limit) {
+  return entries.filter(([, record]) => Number.isFinite(timeMs(record?.[timeField])))
+    .sort((a, b) => timeMs(b[1][timeField]) - timeMs(a[1][timeField]))
+    .slice(0, limit)
+}
+function isFreshNotifyRecord(record, now) {
+  const createdAt = timeMs(record?.createdAt)
+  return createdAt <= now && now - createdAt < NOTIFY_IDEMPOTENCY_TTL_MS
+}
+
+export function latestKnownDotThread(knownDotThreads) {
+  const entries = Object.entries(knownDotThreads ?? {}).filter(([id]) => isNotifyThreadId(id))
+  return keepRecent(entries, 'lastSeenAt', 1)[0]?.[0]
+}
+
 export function defaultState() {
   return {
     version: 1,
@@ -14,6 +38,8 @@ export function defaultState() {
     oauthCredentials: null,
     tasks: {},
     taskCursor: {},
+    knownDotThreads: {},
+    notifyIdempotency: {},
   }
 }
 
@@ -91,6 +117,33 @@ export class StateStore {
       throw error
     }
     await fs.chmod(this.path, 0o600).catch(() => {})
+  }
+
+  async recordDotThread(threadId) {
+    if (!isNotifyThreadId(threadId)) return
+    await this.transaction((state) => {
+      const entries = Object.entries(state.knownDotThreads ?? {}).filter(([id]) => id !== threadId)
+      entries.unshift([threadId, { thread_id: threadId, lastSeenAt: Date.now() }])
+      state.knownDotThreads = Object.fromEntries(keepRecent(entries, 'lastSeenAt', MAX_KNOWN_DOT_THREADS))
+    })
+  }
+
+  async findNotifyIdempotency(key, threadId) {
+    return this.read((state) => {
+      const records = state.notifyIdempotency ?? {}
+      const record = Object.hasOwn(records, key) ? records[key] : undefined
+      return record?.thread_id === threadId && isFreshNotifyRecord(record, Date.now()) ? record : undefined
+    })
+  }
+
+  async recordNotifyIdempotency(key, threadId, messageId) {
+    await this.transaction((state) => {
+      const now = Date.now()
+      const entries = Object.entries(state.notifyIdempotency ?? {})
+        .filter(([id, record]) => id !== key && isFreshNotifyRecord(record, now))
+      entries.unshift([key, { thread_id: threadId, message_id: messageId, createdAt: now }])
+      state.notifyIdempotency = Object.fromEntries(keepRecent(entries, 'createdAt', MAX_NOTIFY_IDEMPOTENCY))
+    })
   }
 
   async ensureOAuthCredentials({ username, password } = {}) {

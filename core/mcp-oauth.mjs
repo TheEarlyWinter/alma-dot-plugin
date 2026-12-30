@@ -67,6 +67,7 @@ export function providerInstructions() {
   return [
     '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若收到 kind=chat 的 dot.event 且事件载荷已包含 request_id 与 text，可直接处理并调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox）；仅在需要确认多条并发待回复请求或载荷不完整时再调用 dot_read_inbox。耗时较长时可用 dot_progress(request_id, text) 报告简短进度。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
     'English: This is the user’s ChatGPT Dot channel inside Alma. When a kind=chat dot.event already includes request_id and text in its payload, respond directly with dot_reply(request_id, text) without calling dot_read_inbox first; call dot_read_inbox only when checking for multiple concurrent pending requests or incomplete payloads. Use dot_progress(request_id, text) for brief updates on longer tasks. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect results with the read/status tools, and rely on completion events to report back. Never mix request IDs or task IDs.',
+    '主动汇报定时任务结果、后台提醒或手动同步摘要时，使用 alma_thread_notify（默认 no_context: true，不触发模型回复或系统锁屏推送）。 Use alma_thread_notify for scheduled task results, background reminders, or manual sync summaries (no_context defaults to true; no new model reply or OS lock-screen push).',
   ].join('\n\n')
 }
 
@@ -247,6 +248,17 @@ export class McpOAuthService {
       ['alma_herdr_send', 'Send follow-up instructions to a Herdr pane.', false, { type: 'object', properties: { pane: { type: 'string' }, task: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['pane', 'task'], additionalProperties: false }],
       ['alma_herdr_read', 'Read recent output from a Herdr pane.', true, { type: 'object', properties: { pane: { type: 'string' }, lines: { type: 'integer', minimum: 1, maximum: 500 } }, required: ['pane'], additionalProperties: false }],
       ['alma_thread_dispatch', 'Spawn a new Alma thread or send a prompt to an existing one.', false, { type: 'object', properties: { title: { type: 'string' }, thread_id: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, prompt: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['prompt'], additionalProperties: false }],
+      ['alma_thread_notify', 'Post a visible notice into an authorized Alma thread (such as a bound Dot DM or dispatched thread) without triggering a model run. Defaults to no_context=true so notices stay out of the next LLM turn unless requested. Delivers via Alma thread sync (not OS push).', false, {
+        type: 'object',
+        properties: {
+          thread_id: { type: 'string' },
+          text: { type: 'string', minLength: 1, maxLength: 8000 },
+          no_context: { type: 'boolean', default: true },
+          idempotency_key: { type: 'string', maxLength: 128 },
+        },
+        required: ['text'],
+        additionalProperties: false,
+      }],
       ['alma_thread_read', 'Read recent messages from an Alma thread.', true, { type: 'object', properties: { thread_id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['thread_id'], additionalProperties: false }],
       ['alma_task_status', 'Inspect task completion watches and deduplication rounds.', true, { type: 'object', properties: { task_id: { type: 'string' } }, additionalProperties: false }],
     ].map(([name, description, readOnly, inputSchema]) => ({ name, description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: !readOnly, idempotentHint: readOnly } }))

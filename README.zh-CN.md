@@ -5,7 +5,6 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#架构总览)
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933.svg)](#环境要求)
-[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)
 
 将 **ChatGPT Dot** 以原生 OpenAI-Compatible 模型提供方与专属个人机器人的形式直接接入 **[Alma](https://alma.now)**，并赋予 Dot 指挥本机 **Alma / Herdr** 编码 Agent 及**完工自动唤醒验收**的完整能力。
 
@@ -22,7 +21,7 @@ ChatGPT Dot 拥有持久化云端记忆、云端电脑与已绑定的各类外�
 | 能力 | 实现方式 |
 | --- | --- |
 | **在 Alma 内直接与 Dot 对话** | 注册原生插件模型 `plugin:alma-dot-plugin:chatgpt-dot:dot`（可再绑成 1:1 专属机器人）。在 Alma 发消息时，插件推送签名 `dot.event (kind=chat)` webhook 唤醒云端 Dot；Dot 通过 `dot_progress` 推送实时进度，最终用 `dot_reply` 写回 Alma 聊天框。 |
-| **由 Dot 指挥本机 Alma / Herdr** | 暴露 8 个本地调度 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出并打回整改。 |
+| **由 Dot 指挥本机 Alma / Herdr** | 暴露 9 个本地调度 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出、打回整改，并向获授权的 Alma 线程发送通知。 |
 | **事件驱动完工自动唤醒** | 自动监听已登记的 Alma 线程（`chat.message.didReceive` / `chat.subagent.didComplete`）与 Herdr 面板（`working -> done`），按 `(task_id, round)` 严格去重，完工后自动推送 `dot.event (kind=task_completed)` 叫醒 Dot 复审，空闲时零轮询、零额度消耗。 |
 | **100% 官方协议合规** | 完整实现 OAuth 2.1（PKCE `S256`、DCR 动态客户端注册、RFC 9207 `iss`、Refresh Token 轮换）、MCP `2025-06-18` 与 Standard Webhooks（`HMAC-SHA256`）签名及 challenge 校验。 |
 | **零第三方依赖** | 仅使用 Node.js 内置模块（`node:http`、`node:https`、`node:crypto`、`node:dns`、`node:child_process`、`node:fs`），轻量透明、易于审计。 |
@@ -181,8 +180,11 @@ alma bot create "ChatGPT Dot" \
 | `alma_herdr_send` | 否 | 向既有 Herdr 面板发送追问或整改指令。 |
 | `alma_herdr_read` | 是 | 读取 Herdr 面板最新输出（限 1–500 行）。 |
 | `alma_thread_dispatch` | 否 | 创建新的 Alma 线程或向既有 `thread_id` 发送提示词，并可选开启完工监听。 |
+| `alma_thread_notify` | 否 | 通过 Alma 线程同步向已授权的线程写入可见通知，不是系统锁屏推送，也不触发模型回复。`no_context` 默认 `true`。 |
 | `alma_thread_read` | 是 | 读取 Alma 线程近期消息（`--full`，长度受控）。 |
 | `alma_task_status` | 是 | 查询当前已登记任务的监听状态与完工去重游标。 |
+
+仅在希望通知进入下一轮模型上下文时，设 `no_context: false`。发送通知本身不会启动新一轮对话。
 
 ---
 
@@ -197,7 +199,11 @@ alma bot create "ChatGPT Dot" \
 | `replyTimeoutSec` | `240` | Alma 单轮等待 Dot 调用 `dot_reply` 的最大超时秒数。 |
 | `pollIntervalMs` | `5000` | Herdr 状态轮询间隔（**仅当存在监听中的 Herdr 任务时启用**）。 |
 | `instantAck` | `true` | 流式回复中在 webhook 送达 OpenAI 后立即输出可折叠状态提示（`reasoning_content`），减少空等感。 |
+| `defaultNotifyThreadId` | `""` | `alma_thread_notify` 省略 `thread_id` 时使用的默认授权线程。 |
+| `allowedNotifyThreadIds` | `[]` | 额外授权的 Alma 线程 ID；未配置默认线程时用名单首项。 |
 | `enabled` | `true` | 是否启用本地 Provider 与完工监听器。 |
+
+显式指定的 `thread_id` 必须在以上配置中，或是最近用过的 ChatGPT Dot 线程、已登记的 Alma 任务线程。省略 `thread_id` 且未配置时，默认发到最近使用的 Dot 线程；如果还没有，先在目标线程与 Dot 对话一次。重试时复用 `idempotency_key`，可在缓存有效期间避免向同一线程重复发送（24 小时，最多 200 条）。
 
 ### 环境变量（可选）
 
@@ -226,7 +232,7 @@ alma bot create "ChatGPT Dot" \
 npm test
 ```
 
-内置 11 组全离线集成测试，覆盖 OAuth 持久化与重启续连、PKCE/DCR/RFC 9207/CSP、MCP Events challenge 与事件过滤、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、并发 SSE 隔离与失败秒返、无敏阶段耗时埋点与即时 `reasoning_content` 提示、安全 CLI 参数向量、Alma 钩子与 Herdr 完工监听，以及插件完整激活/释放生命周期。
+内置全离线测试，覆盖线程通知的授权与幂等、 OAuth 持久化与重启续连、PKCE/DCR/RFC 9207/CSP、MCP Events challenge 与事件过滤、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、并发 SSE 隔离与失败秒返、无敏阶段耗时埋点与即时 `reasoning_content` 提示、安全 CLI 参数向量、Alma 钩子与 Herdr 完工监听，以及插件完整激活/释放生命周期。
 
 ---
 
@@ -241,3 +247,5 @@ npm test
 ## License
 
 [MIT](./LICENSE)
+
+[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)
