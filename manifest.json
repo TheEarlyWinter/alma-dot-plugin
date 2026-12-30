@@ -1,0 +1,67 @@
+{
+  "id": "alma-dot-plugin",
+  "name": "Alma Dot",
+  "version": "0.1.0",
+  "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
+  "author": "TheEarlyWinter",
+  "main": "main.ts",
+  "type": ["provider", "integration", "ui"],
+  "engines": { "alma": ">=0.1.0" },
+  "permissions": [
+    "providers:manage",
+    "network:localhost",
+    "network:fetch",
+    "shell:execute",
+    "chat:read"
+  ],
+  "activationEvents": ["onStartup"],
+  "contributes": {
+    "providers": [
+      {
+        "id": "chatgpt-dot",
+        "name": "ChatGPT Dot",
+        "authType": "none"
+      }
+    ],
+    "commands": [
+      { "id": "status", "title": "ChatGPT Dot: Show status", "category": "ChatGPT Dot" },
+      { "id": "openPanel", "title": "ChatGPT Dot: Open control panel", "category": "ChatGPT Dot" }
+    ],
+    "configuration": {
+      "title": "ChatGPT Dot",
+      "properties": {
+        "baseUrl": {
+          "type": "string",
+          "default": "https://dot.example.com",
+          "description": "Public HTTPS issuer URL used by ChatGPT OAuth and MCP Events."
+        },
+        "port": {
+          "type": "number",
+          "default": 49725,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Loopback-only local HTTP server port."
+        },
+        "replyTimeoutSec": {
+          "type": "number",
+          "default": 240,
+          "minimum": 10,
+          "maximum": 1800,
+          "description": "Maximum time Alma waits for Dot to reply to one chat request."
+        },
+        "pollIntervalMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 1000,
+          "maximum": 60000,
+          "description": "Herdr status poll interval while watched tasks exist."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the local provider and task watcher."
+        }
+      }
+    }
+  }
+}

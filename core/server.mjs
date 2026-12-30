@@ -1,0 +1,142 @@
+import http from 'node:http'
+import crypto from 'node:crypto'
+import os from 'node:os'
+import path from 'node:path'
+import { StateStore, defaultStatePath } from './state.mjs'
+import { McpOAuthService } from './mcp-oauth.mjs'
+import { OpenAICompatServer } from './openai-compat.mjs'
+import { CompletionWatcher } from './watcher.mjs'
+import { createAlmaRunner, createAlmaTools } from './alma-cli.mjs'
+
+function loopbackHost(host) { return ['127.0.0.1', '::1', 'localhost'].includes(String(host).replace(/^\[|\]$/g, '').toLowerCase()) }
+function json(res, status, body) {
+  const text = JSON.stringify(body)
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(text) })
+  res.end(text)
+}
+function basePathOf(baseUrl) {
+  const url = new URL(baseUrl)
+  const pathname = url.pathname.replace(/\/+$/, '')
+  return pathname === '/' ? '' : pathname
+}
+function routePath(pathname, prefix) {
+  if (prefix && (pathname === prefix || pathname.startsWith(`${prefix}/`))) return pathname.slice(prefix.length) || '/'
+  return pathname
+}
+
+export async function createDotServer({
+  host = '127.0.0.1',
+  port = 49725,
+  baseUrl = process.env.DOT_PUBLIC_BASE_URL || 'https://dot.example.com',
+  statePath = process.env.ALMA_DOT_STATE_PATH || defaultStatePath(),
+  replyTimeoutSec = 240,
+  pollIntervalMs = 5000,
+  localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
+  runner = createAlmaRunner(),
+  webhookTransport,
+  callbackValidator,
+  parseHerdrStatus,
+  context,
+  watch = true,
+} = {}) {
+  if (!loopbackHost(host)) throw new Error('Alma Dot local server must bind only to loopback (127.0.0.1 or ::1)')
+  if (!Number.isInteger(Number(port)) || Number(port) < 0 || Number(port) > 65535) throw new Error('Invalid local provider port')
+  const publicBaseUrl = String(baseUrl).replace(/\/+$/, '')
+  const basePath = basePathOf(publicBaseUrl)
+  const store = await new StateStore(statePath).init()
+  const hadCredentials = Boolean(await store.read((state) => state.oauthCredentials))
+  const oauthCredentials = await store.ensureOAuthCredentials()
+  let watcher
+  let compat
+  const mcp = new McpOAuthService({ store, baseUrl: publicBaseUrl, webhookTransport, callbackValidator })
+  compat = new OpenAICompatServer({
+    apiKey: localApiKey,
+    port: Number(port),
+    replyTimeoutSec: Number(replyTimeoutSec),
+    hasActiveSubscriptions: (kind) => mcp.hasActiveSubscriptions(kind),
+    publishEvent: (event) => mcp.publishEvent(event),
+    publicBaseUrl,
+  })
+  if (watch) {
+    watcher = new CompletionWatcher({
+      store,
+      runner,
+      context,
+      pollIntervalMs: Number(pollIntervalMs),
+      ...(parseHerdrStatus ? { parseStatus: parseHerdrStatus } : {}),
+      publishEvent: (event) => mcp.publishEvent(event),
+    })
+    await watcher.start()
+  }
+  const almaTools = createAlmaTools({ runner, watcher, context })
+  mcp.setTools({
+    ...almaTools,
+    dot_read_inbox: async () => ({ pending: compat.readInbox() }),
+    dot_progress: async ({ request_id, text }) => compat.progress(request_id, text),
+    dot_reply: async ({ request_id, text }) => compat.reply(request_id, text),
+  })
+  const server = http.createServer(async (req, res) => {
+    let pathname = '/'
+    try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot' })
+    if (pathname.startsWith('/v1/')) {
+      if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
+        return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })
+      }
+      return compat.handle(req, res, pathname)
+    }
+    const publicPath = routePath(pathname, basePath)
+    try {
+      const handled = await mcp.handle(req, res, publicPath)
+      if (handled !== false) return handled
+      return json(res, 404, { error: 'not_found' })
+    } catch (error) {
+      if (!res.headersSent) return json(res, error.statusCode || 500, { error: 'internal_error' })
+      res.destroy()
+    }
+  })
+  let listening = false
+  let actualPort = Number(port)
+  return {
+    host,
+    get port() { return actualPort },
+    baseUrl: publicBaseUrl,
+    statePath: store.path,
+    localApiKey,
+    oauthCredentials,
+    credentialsCreated: !hadCredentials,
+    store,
+    mcp,
+    compat,
+    watcher,
+    server,
+    async listen() {
+      if (listening) return this
+      await new Promise((resolve, reject) => {
+        const onError = (error) => { server.off('listening', onListen); reject(error) }
+        const onListen = () => { server.off('error', onError); resolve() }
+        server.once('error', onError)
+        server.once('listening', onListen)
+        server.listen(Number(port), host)
+      })
+      const address = server.address()
+      actualPort = typeof address === 'object' && address ? address.port : Number(port)
+      compat.port = actualPort
+      listening = true
+      return this
+    },
+    async close() {
+      if (watcher) await watcher.dispose()
+      compat.close()
+      if (server.listening) {
+        const closed = new Promise((resolve) => server.close(resolve))
+        server.closeIdleConnections?.()
+        server.closeAllConnections?.()
+        await closed
+      }
+      listening = false
+    },
+  }
+}
+
+export { basePathOf, routePath }

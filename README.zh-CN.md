@@ -1,0 +1,242 @@
+# Alma Dot Plugin
+
+[English](./README.md) | **简体中文**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#架构总览)
+[![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933.svg)](#环境要求)
+[![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)
+
+将 **ChatGPT Dot** 以原生 OpenAI-Compatible 模型提供方与专属个人机器人的形式直接接入 **[Alma](https://alma.now)**，并赋予 Dot 指挥本机 **Alma / Herdr** 编码 Agent 及**完工自动唤醒验收**的完整能力。
+
+> **100% OpenAI 官方协议（OAuth 2.1 + MCP Events / Standard Webhooks）**：不碰私有接口、不存账号 Cookie 或会话令牌、无需 Slack / 邮箱中转、零第三方 npm 依赖。
+
+---
+
+## 核心特性
+
+ChatGPT Dot 拥有持久化云端记忆、云端电脑与已绑定的各类外部连接器；而 **Alma + Herdr** 擅长在本机并行调度多种编码模型与 Agent（Claude Code、Codex、OpenCode、DeepSeek、Muse 等）。
+
+`alma-dot-plugin` 用一个纯本地回环服务将两者合二为一，实现**双入口共享同一个 Dot 大脑**：
+
+| 能力 | 实现方式 |
+| --- | --- |
+| **在 Alma 内直接与 Dot 对话** | 注册原生插件模型 `plugin:alma-dot-plugin:chatgpt-dot:dot`（可再绑成 1:1 专属机器人）。在 Alma 发消息时，插件推送签名 `dot.event (kind=chat)` webhook 唤醒云端 Dot；Dot 通过 `dot_progress` 推送实时进度，最终用 `dot_reply` 写回 Alma 聊天框。 |
+| **由 Dot 指挥本机 Alma / Herdr** | 暴露 8 个本地调度 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出并打回整改。 |
+| **事件驱动完工自动唤醒** | 自动监听已登记的 Alma 线程（`chat.message.didReceive` / `chat.subagent.didComplete`）与 Herdr 面板（`working -> done`），按 `(task_id, round)` 严格去重，完工后自动推送 `dot.event (kind=task_completed)` 叫醒 Dot 复审，空闲时零轮询、零额度消耗。 |
+| **100% 官方协议合规** | 完整实现 OAuth 2.1（PKCE `S256`、DCR 动态客户端注册、RFC 9207 `iss`、Refresh Token 轮换）、MCP `2025-06-18` 与 Standard Webhooks（`HMAC-SHA256`）签名及 challenge 校验。 |
+| **零第三方依赖** | 仅使用 Node.js 内置模块（`node:http`、`node:https`、`node:crypto`、`node:dns`、`node:child_process`、`node:fs`），轻量透明、易于审计。 |
+
+---
+
+## 架构总览
+
+```mermaid
+flowchart LR
+  subgraph Local["本机（仅绑定回环 127.0.0.1:49725）"]
+    UI["Alma 主聊天 / 专属机器人 (@dot)"] -->|"POST /v1/chat/completions (SSE)"| Compat["OpenAI 兼容桥接层<br/>(/v1/* 严禁公网访问)"]
+    Compat -->|"publishEvent(kind=chat)"| MCP["OAuth 2.1 + MCP Events 服务<br/>(/.well-known/*, /oauth/*, /mcp)"]
+    Watcher["完工监听器<br/>(Alma 钩子 + 按需 Herdr 轮询)"] -->|"publishEvent(kind=task_completed)"| MCP
+    MCP -->|"execFile (shell: false)"| CLI["Alma / Herdr CLI 与编码 Agent"]
+    MCP <-->|"原子落盘 0600"| State["~/.config/alma-dot-plugin/state.json"]
+  end
+
+  subgraph Edge["公网标准 443 HTTPS 入口"]
+    Tunnel["Cloudflare Named Tunnel / Tailscale Funnel<br/>仅放行: /.well-known/*, /oauth/*, /mcp<br/>其余全部返回 404（封死 /v1/*）"]
+  end
+
+  subgraph Cloud["OpenAI 云端"]
+    Dot["ChatGPT Dot<br/>(完整保留原记忆、人设与云端能力)"]
+  end
+
+  MCP -->|"Standard Webhooks (HMAC-SHA256)"| Dot
+  Dot -->|"OAuth 2.1 Bearer + JSON-RPC 2.0"| Tunnel
+  Tunnel -->|"HTTP -> 127.0.0.1:49725"| MCP
+```
+
+---
+
+## 环境要求
+
+- **[Alma](https://alma.now)**（`>= 0.1.0`）且已安装 `alma` CLI。
+- **Node.js `>= 20`**（用于运行本地离线单测；插件运行期由 Alma 内置运行时加载）。
+- **ChatGPT Plus / Pro** 账号（具备自定义 MCP 服务器与 Dot 入口）。
+- 一个 **标准 443 端口的有效公网 HTTPS 域名**（例如 **Cloudflare Named Tunnel** 或 **Tailscale Funnel**）。
+
+---
+
+## 快速上手
+
+### 1. 安装插件到 Alma
+
+将本仓库复制到 Alma 全局插件目录：
+
+- **macOS / Linux**：`~/.config/alma/plugins/alma-dot-plugin`
+- **Windows**：`%USERPROFILE%\.config\alma\plugins\alma-dot-plugin`
+
+触发 Alma 热加载：
+
+```bash
+curl -X POST http://127.0.0.1:23001/api/plugins/refresh
+```
+
+### 2. 配置公网域名并启用模型
+
+把你的公网 HTTPS 域名（不要带末尾 `/mcp`）写入 Alma 插件配置：
+
+```bash
+curl -X PUT http://127.0.0.1:23001/api/plugins/alma-dot-plugin/settings \
+  -H "Content-Type: application/json" \
+  -d '{"baseUrl":"https://dot.example.com"}'
+```
+
+刷新使配置生效，并启用 `dot` 模型：
+
+```bash
+curl -X POST http://127.0.0.1:23001/api/plugins/refresh
+curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt-dot/models" \
+  -H "Content-Type: application/json" \
+  -d '{"models":["dot"]}'
+```
+
+确认本地回环健康检查返回正常：
+
+```bash
+curl http://127.0.0.1:49725/health
+# {"ok":true,"provider":"chatgpt-dot"}
+```
+
+### 3. 配置公网反代 / 隧道（严格路径白名单）
+
+插件本身**不会**启动任何内网穿透，也不会监听公网网卡。推荐在 **Cloudflare Named Tunnel**（`~/.cloudflared/config.yml`）中配置精确路径白名单，确保 `/v1/*` 绝不暴露到公网：
+
+```yaml
+ingress:
+  # 仅放行 OAuth 元数据、OAuth 授权与 /mcp 端点
+  - hostname: dot.example.com
+    path: ^/(\.well-known/|mcp/\.well-known/|oauth/|mcp$)
+    service: http://127.0.0.1:49725
+  # 同域名其他路径（含 /v1/*）一律 404
+  - hostname: dot.example.com
+    service: http_status:404
+  - service: http_status:404
+```
+
+连接 ChatGPT 前先做两项公网自检：
+
+```bash
+curl -i https://dot.example.com/.well-known/oauth-protected-resource   # 应返回 200
+curl -i https://dot.example.com/v1/models                               # 应返回 404
+```
+
+### 4. 在 ChatGPT 中绑定 `AlmaDot` 并订阅 `dot.event`
+
+1. 打开 **ChatGPT → 插件 → 添加 → 添加自定义 MCP 服务器**。
+2. 填写信息：
+   - **名称**：`AlmaDot`
+   - **服务器 URL**：`https://dot.example.com/mcp`
+   - **身份验证**：`OAuth`
+3. 点击 **创建为插件**。在弹出的本地 OAuth 授权页中，输入首次激活时自动生成的强口令（可在 Alma 的 **ChatGPT Dot** 面板或 `~/.config/alma-dot-plugin/state.json` 的 `oauthCredentials` 中查看）。
+4. *（推荐）* 在 ChatGPT 插件设置里将 `AlmaDot` 权限设为「允许使用所有工具」，避免派活和验收时频繁弹窗确认。
+5. 打开你的 **ChatGPT Dot** 对话框（挂载 `AlmaDot`），发送下面这句话完成事件订阅：
+
+```text
+请使用 AlmaDot 的 MCP Events 订阅 dot.event 事件（参数留空）。以后收到 kind=chat 的事件时，请先用 dot_read_inbox 查看请求，可用 dot_progress 汇报简短进度，最后务必用 dot_reply(request_id, text) 把回复发回 Alma；收到 kind=task_completed 事件时，请用对应的 read/status 工具核验任务结果并汇报。请现在完成订阅并告诉我结果。
+```
+
+### 5. 可选：在 Alma 中创建专属个人机器人
+
+为 Dot 创建一个常驻侧边栏的 1:1 专属机器人（`proactive` 默认为关闭，不会白耗 ChatGPT Plus 额度）：
+
+```bash
+alma bot create "ChatGPT Dot" \
+  --slug dot \
+  --model "plugin:alma-dot-plugin:chatgpt-dot:dot" \
+  --description "ChatGPT Dot · 统筹规划与多 Agent 调度验收"
+```
+
+---
+
+## 真机实测总结的 4 个底层避坑点（已内置解决）
+
+在真实环境联调 OpenAI ChatGPT Dot 与 MCP Events 时，以下 4 个坑最容易让人卡死，本插件均已原生兼容：
+
+1. **必须使用标准 443 端口**：OpenAI 服务端会直接拒绝非 443 端口的自定义 MCP 地址（例如 `:8443` 不会发出任何探测请求）。请务必通过标准 443 HTTPS 暴露。
+2. **必须补齐 OAuth 2.1 + 标准 `initialize`（`2025-06-18`）**：无鉴权或响应 `server/discover` 的服务，往往会在 `events/subscribe` 阶段触发 OpenAI 返回无明确原因的 `"The task service returned an unexpected error."`。本插件完整实现 OAuth 2.1（DCR + PKCE `S256` + RFC 9207 `iss` + CSP `form-action 'self' https:`），对 `server/discover` 显式返回 `-32601`，严格走标准 `initialize` 握手。
+3. **兼容本机 TUN 代理 Fake-IP（`198.18.0.0/15`）**：开启 Mihomo/Clash TUN 模式的机器上，`dns.lookup('connectors.api.openai.com')` 会解析出 `198.18.x.x`，常规 SSRF 校验会误杀。`core/webhook.mjs` 仅对**合法公网域名解析出的 Fake-IP** 放行（并保持按原域名与 TLS SNI 建连），同时依然严格拦截裸 IP 字面量（`https://198.18.x.x/...`）和一切私网/回环地址。
+4. **重启后连接与订阅自动保留**：OAuth 客户端、Token 哈希（SHA-256）与 webhook 订阅均以原子写入（`0600`）持久化在 `state.json`，重启 Alma 无需重新授权或重新订阅。
+
+---
+
+## MCP 工具清单
+
+| 工具名 | 只读 | 说明 |
+| --- | :---: | --- |
+| `dot_read_inbox` | 是 | 读取等待 Dot 回复的 Alma 用户请求（含 `request_id`、正文与精简上下文，已过滤超长 system prompt）。 |
+| `dot_progress` | 否 | 向等待中的 Alma SSE 对话流推送简短进度提示（`> [进度] ...`）。 |
+| `dot_reply` | 否 | 按精确 `request_id` 将最终回复写回对应的 Alma 对话。 |
+| `alma_list_workspaces` | 是 | 列出本机 Herdr 工作区与当前编码会话状态。 |
+| `alma_list_models` | 是 | 列出 Alma 已配置的模型提供方与可用模型。 |
+| `alma_herdr_dispatch` | 否 | 在指定工作区/目录拉起 Herdr 编码任务（支持指定 `agent`、`model`、`effort`）并可选开启完工监听。 |
+| `alma_herdr_send` | 否 | 向既有 Herdr 面板发送追问或整改指令。 |
+| `alma_herdr_read` | 是 | 读取 Herdr 面板最新输出（限 1–500 行）。 |
+| `alma_thread_dispatch` | 否 | 创建新的 Alma 线程或向既有 `thread_id` 发送提示词，并可选开启完工监听。 |
+| `alma_thread_read` | 是 | 读取 Alma 线程近期消息（`--full`，长度受控）。 |
+| `alma_task_status` | 是 | 查询当前已登记任务的监听状态与完工去重游标。 |
+
+---
+
+## 配置项说明
+
+### 插件配置（`manifest.json`）
+
+| 键名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `baseUrl` | `https://dot.example.com` | 公网 HTTPS 域名（不含末尾 `/mcp`），需与 ChatGPT MCP 配置一致。 |
+| `port` | `49725` | 仅监听 `127.0.0.1` 的本地端口。 |
+| `replyTimeoutSec` | `240` | Alma 单轮等待 Dot 调用 `dot_reply` 的最大超时秒数。 |
+| `pollIntervalMs` | `5000` | Herdr 状态轮询间隔（**仅当存在监听中的 Herdr 任务时启用**）。 |
+| `enabled` | `true` | 是否启用本地 Provider 与完工监听器。 |
+
+### 环境变量（可选）
+
+| 变量名 | 说明 |
+| --- | --- |
+| `DOT_PUBLIC_BASE_URL` | 独立运行服务时覆盖默认 `baseUrl`。 |
+| `ALMA_DOT_STATE_PATH` | 自定义 `state.json` 路径（默认 `~/.config/alma-dot-plugin/state.json`）。 |
+| `DOT_OAUTH_USERNAME` / `DOT_OAUTH_PASSWORD` | 首次启动前自定义初始 OAuth 用户名与密码。 |
+| `ALMA_CLI` | 显式指定 `alma` CLI 或 Windows `alma.cmd` 的路径。 |
+
+---
+
+## 安全模型
+
+- **仅绑定本地回环**：强制只允许 `127.0.0.1` / `::1` / `localhost`。
+- **`/v1/*` 双重隔离**：本地聊天适配接口不仅要求每进程随机 Bearer Key，还会直接以 `403` 拒绝携带 `cf-connecting-ip`、`x-forwarded-for`、`x-real-ip` 等反代头的请求，纵深防误暴露。
+- **零 Shell 拼接注入**：全部 `alma` CLI 调用统一走 `child_process.execFile(..., { shell: false })`；Windows 下自动解析 `alma.cmd` 内的 `[bun.exe, cli/alma]` 直接启动，不经过 `cmd.exe`。
+- **凭据最小暴露**：Access/Refresh Token 仅落盘 SHA-256 哈希；`state.json` 原子写入且权限 `0600`；任务完工摘要自动脱敏 Bearer / `whsec_` / Slack Token / 常见密码字段。
+- **防自激环路**：监听器自动跳过来自 `chatgpt-dot` 提供方自身的回复事件，并按 `(task_id, round)` 去重。
+
+---
+
+## 运行自动化测试
+
+```bash
+npm test
+```
+
+内置 10 组全离线集成测试，覆盖 OAuth 持久化与重启续连、PKCE/DCR/RFC 9207/CSP、MCP Events challenge 与事件过滤、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、并发 SSE 隔离与失败秒返、安全 CLI 参数向量、Alma 钩子与 Herdr 完工监听，以及插件完整激活/释放生命周期。
+
+---
+
+## 常见问题排查
+
+- **Alma 回复提示 Dot 尚未订阅 `dot.event`**：确认 ChatGPT 中已连接 `AlmaDot`，并让 Dot 订阅 `dot.event`；可在 Alma 中执行命令 `ChatGPT Dot: Show status` 查看当前活跃订阅数。
+- **秒返「推送唤醒事件失败」**：检查公网隧道是否在线、`https://<你的域名>/.well-known/oauth-protected-resource` 是否返回 `200`，以及本机能否访问 `https://connectors.api.openai.com`；若订阅已被 OpenAI 返回 `410 Gone`，在 Dot 里重新订阅一次即可。
+- **ChatGPT 创建自定义 MCP 时报错**：确认入口为**标准 443 端口**的有效 HTTPS 证书，且 `/.well-known/oauth-protected-resource` 与 `/.well-known/oauth-authorization-server` 均返回 `200`。
+
+---
+
+## License
+
+[MIT](./LICENSE)

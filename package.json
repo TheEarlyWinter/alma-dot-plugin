@@ -1,0 +1,10 @@
+{
+  "name": "alma-dot-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Alma provider, local MCP Events bridge, and Dot task scheduler plugin",
+  "scripts": {
+    "test": "node --test test/all.test.mjs"
+  }
+}
