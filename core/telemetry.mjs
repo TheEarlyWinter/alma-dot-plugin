@@ -117,11 +117,9 @@ export class LatencyLogger {
 
   markMcpCall({ method, toolName, requestId }) {
     const now = this.nowMono()
-    let state = (requestId && this.#tracked.get(requestId)) || null
-    if (!state && this.#latestEvent && (now - (this.#latestEvent.postStartMono ?? now)) < 10 * 60 * 1000) {
-      state = this.#latestEvent
-    }
-    if (!state) return null
+    const state = requestId && this.#tracked.get(requestId)
+    // A tool invocation without an explicit request id may belong to a different chat.
+    if (!state) return this.record({ stage: 'mcp_unattributed', rpc_method: method, tool_name: toolName })
     const sinceEvent = state.postStartMono != null ? roundMs(now - state.postStartMono) : undefined
     const sinceWebhookDone = state.webhookDoneMono != null ? roundMs(now - state.webhookDoneMono) : undefined
     if (!state.firstMcpRecorded) {

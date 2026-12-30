@@ -278,9 +278,10 @@ test('MCP initialize, server/discover refusal, dot.event schemas, challenge veri
     const created = resultOf(await mcp(server, auth.token, 'events/subscribe', { name: 'dot.event', arguments: {}, delivery: { mode: 'webhook', url: CALLBACK, secret: SECRET } }))
     assert.match(created.id, /^sub_/)
     const filtered = resultOf(await mcp(server, auth.token, 'events/subscribe', { name: 'dot.event', arguments: { kind: 'chat' }, delivery: { mode: 'webhook', url: CALLBACK, secret: SECRET } }))
-    assert.equal(filtered.id, created.id)
-    assert.equal((await server.mcp.activeSubscriptions('chat')).length, 1)
-    assert.equal((await server.mcp.activeSubscriptions('task_completed')).length, 0)
+    assert.notEqual(filtered.id, created.id)
+    assert.equal((await server.mcp.activeSubscriptions('chat')).length, 2)
+    assert.equal((await server.mcp.activeSubscriptions('task_completed')).length, 1)
+    assert.equal((await mcp(server, auth.token, 'events/unsubscribe', { id: filtered.id })).body.result.removed, true)
     const badFilter = await mcp(server, auth.token, 'events/subscribe', { name: 'dot.event', arguments: { unknown_key: 'x' }, delivery: { mode: 'webhook', url: CALLBACK, secret: SECRET } })
     assert.equal(badFilter.body.error.code, -32602)
     const mismatchEvents = []
@@ -602,7 +603,7 @@ test('alma_thread_notify publishes the MCP contract and uses a shell-free argume
   assert.deepEqual(tool.inputSchema, {
     type: 'object',
     properties: {
-      thread_id: { type: 'string' }, text: { type: 'string', minLength: 1, maxLength: 8000 },
+      thread_id: { type: 'string' }, text: { type: 'string', minLength: 1 }, timeout_ms: { type: 'integer', minimum: 1 },
       no_context: { type: 'boolean', default: true }, idempotency_key: { type: 'string', maxLength: 128 },
     },
     required: ['text'], additionalProperties: false,
@@ -643,10 +644,10 @@ test('alma_thread_notify authorizes watched tasks and Dot hooks without completi
   const dot = { providerId: 'plugin:alma-dot-plugin:chatgpt-dot' }
   const finalMessage = { role: 'assistant', text: 'must not complete a task from willSend' }
   await server.watcher.registerTask({ task_id: 'test_notify_watched', kind: 'thread', thread_id: taskThread })
-  await assert.rejects(notify({ thread_id: 'test_notify_unknown' }), /not authorized/)
-  await assert.rejects(notify({ thread_id: 'constructor' }), /not authorized/)
-  await assert.rejects(notify(), /Set defaultNotifyThreadId.*chat with ChatGPT Dot/)
+  await assert.rejects(notify({ thread_id: 'constructor' }), /Invalid thread_id/)
+  await assert.rejects(notify(), /Specify thread_id/)
   assert.equal(calls.length, 0)
+  assert.equal((await notify({ thread_id: 'test_notify_unknown' })).thread_id, 'test_notify_unknown')
   assert.equal((await notify({ thread_id: taskThread })).thread_id, taskThread)
 
   const willSend = hooks.get('chat.message.willSend')
@@ -663,7 +664,7 @@ test('alma_thread_notify authorizes watched tasks and Dot hooks without completi
   assert.equal(known[knownThread].thread_id, knownThread)
   assert.ok(Number.isFinite(known[knownThread].lastSeenAt))
   assert.equal((await notify({ thread_id: knownThread })).thread_id, knownThread)
-  assert.equal((await notify()).thread_id, knownThread)
+  await assert.rejects(notify(), /Specify thread_id/)
   assert.equal((await server.watcher.listTasks('test_notify_watched'))[0].status, 'watching')
   assert.deepEqual(events, [])
 
@@ -690,7 +691,7 @@ test('alma_thread_notify uses the first allowlisted thread and rejects malformed
     runner: async (args) => { calls.push(args); return { stdout: '' } },
   })
   const notify = server.mcp.tools.alma_thread_notify
-  for (const text of ['', ' \t\n ', 'x'.repeat(8001), null, 123]) {
+  for (const text of ['', ' \t\n ', 'x'.repeat(1000001), null, 123]) {
     await assert.rejects(notify({ text }), /text/)
   }
   for (const thread_id of ['x', '', ' test_notify_first', 'x'.repeat(102), null, '--no-context']) {
@@ -784,4 +785,226 @@ test('alma_thread_notify reports CLI busy without retrying or caching a failed s
 
 test('all tests clean their temporary directories', async () => {
   assert.equal(tempDirs.size, 0, `leaked temporary directories: ${[...tempDirs].join(', ')}`)
+})
+
+test('integrated Dot: system routing, full text, pure files, MCP image response and exact dispatch matching', async (t) => {
+  const hooks = new Map()
+  const events = []
+  const calls = []
+  const context = { events: { on(name, fn) { hooks.set(name,fn); return () => hooks.delete(name) } } }
+  const runner = async args => {
+    calls.push(args)
+    if (args[0] === 'thread' && args[1] === 'spawn') {
+      await hooks.get('chat.message.didReceive')({ threadId: 'fast_thread', message: { id: 'fast_final', role: 'assistant', isFinal: true, content: 'FAST' } }, {})
+      return { stdout: 'fast_thread' }
+    }
+    throw new Error('Unexpected CLI call: ' + args.slice(0,2).join(' '))
+  }
+  const server = await startNotifyTestServer(t, { runner, context, watch:true, webhookTransport: fakeWebhookTransport(events) })
+  const {token} = await seedClient(server)
+  await server.store.transaction(s => { s.subscriptions.sub_test.expiresAt = null })
+  const {tools} = resultOf(await mcp(server,token,'tools/list'))
+  const send = tools.find(x => x.name === 'alma_send_file')
+  assert.deepEqual(send._meta['openai/fileParams'], ['file'])
+  assert.deepEqual(send.inputSchema.properties.file.required, ['download_url','file_id'])
+  const begin = async (threadId,content) => {
+    const output = {}
+    hooks.get('chat.system.transform')({ threadId, providerId:'plugin:alma-dot-plugin:chatgpt-dot', systemPrompt:'PRIVATE' }, output)
+    const req = await fetch(server.baseUrl + '/v1/chat/completions', {
+      method: 'POST', headers: { authorization: 'Bearer ' + server.localApiKey, 'content-type':'application/json' },
+      body: JSON.stringify({ stream:true,messages:[{ role:'system',content:output.systemPrompt },{role:'user',content}] })
+    })
+    assert.equal(req.status,200)
+    const record = await waitFor(() => events.find(e => e.event.data?.thread_id === threadId))
+    assert(!record.body.includes('PRIVATE') && !record.body.includes('base64,'))
+    const data = record.event.data
+    const {payloadSchema} = resultOf(await mcp(server, token,'events/list')).events[0]
+    for (const key of Object.keys(data)) assert.ok(payloadSchema.properties[key], key)
+    return { req, data }
+  }
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lD0AAAAASUVORK5CYII='
+  const [photo, doc, long] = await Promise.all([
+    begin('origin_photo',[{type:'image_url',image_url:{url:'data:image/png;base64,'+png}}]),
+    begin('origin_document',[{type:'file',file:{filename:'small.txt',file_data:'data:text/plain;base64,SGVsbG8='}}]),
+    begin('origin_long','x'.repeat(14000)+'STOP'),
+  ])
+  for (const item of [photo, doc]) {
+    const {request_id,attachments} = item.data
+    const result = resultOf(await mcp(server,token,'tools/call',{name:'dot_read_attachment',arguments:{request_id,attachment_id:attachments[0].attachment_id}}))
+    if (item === photo) assert.equal(result.content[0].data,png)
+    else assert.equal(JSON.parse(result.content[0].text).data_base64,'SGVsbG8=')
+  }
+  assert.equal(long.data.text_truncated,true)
+  assert.match((await callTool(server,token,'dot_read_inbox',{request_id:long.data.request_id,offset:12000})).text,/STOP$/)
+  for (const {req,data} of [long,doc,photo]) {
+    const reply = await callTool(server,token,'dot_reply',{request_id:data.request_id,text:data.thread_id})
+    assert.equal(reply.ok,true)
+    assert.ok((await req.text()).includes(data.thread_id))
+  }
+  const task = await callTool(server,token,'alma_thread_dispatch',{prompt:'synthetic fast reply'})
+  await waitFor(() => events.find(x=>x.event.data.task_id === task.task_id))
+  assert.equal(events.filter(x=>x.event.data.task_id === task.task_id).length,1)
+  assert.equal((await server.watcher.listTasks(task.task_id))[0].status,'completed')
+})
+
+test('native Herdr output has an agent column, no heading, and arbitrary title text', async () => {
+  const { statusForPane } = await import('../core/watcher.mjs')
+  const output = '    hc:t410     agy    done          Tab 1 — working\n    hc:t41     opencode working       OC | idle\n    hc:t42     codex idle          Tab 3 — working'
+  assert.equal(statusForPane(output,'hc:t41'),'working')
+  assert.equal(statusForPane(output,'hc:t42'),'idle')
+  assert.equal(statusForPane(output,'hc:t4'),null)
+})
+
+test('restart replays only unacknowledged chat events and persists acknowledgement', async t => {
+  const dir = await tempDir()
+  const events = []
+  const options = { statePath: path.join(dir, 'state.json'), webhookTransport: fakeWebhookTransport(events) }
+  let server = await startServer(options)
+  t.after(async () => { try { await server?.close() } finally { await cleanupDir(dir) } })
+  await seedClient(server)
+  await server.store.transaction(state => {
+    state.pendingChats = Object.fromEntries(['sent', 'uncertain'].map(id => [id, {
+      request_id: id, status: 'pending', thread_id: 'test_origin', webhook_confirmed: id === 'sent',
+      history: [], text: id, created_at: new Date().toISOString(),
+    }]))
+  })
+  await server.close()
+  server = await startServer(options)
+  await waitFor(() => server.store.read(state => state.pendingChats.uncertain?.webhook_confirmed))
+  assert.deepEqual(events.map(e => [e.event.eventId, e.event.data.request_id]), [['evt_uncertain', 'uncertain']])
+  assert.equal(server.compat.readInbox().length, 2)
+  await server.close()
+  server = await startServer(options)
+  assert.equal(server.compat.readInbox().length, 2)
+  assert.equal(events.length, 1)
+})
+
+test('cancel only one watch and its pending retries', async t => {
+  const s = await startNotifyTestServer(t, { watch:true, webhookTransport:fakeWebhookTransport([]) })
+  const {token} = await seedClient(s, {subscription:false})
+  await s.store.transaction(state => {
+    for (const id of ['one','two']) {
+      state.tasks[id] = {kind:'thread', task_id:id, status:'watching'}
+      state.watcherOutbox[id] = {task_id:id, status:'pending',next_attempt_at: Date.now()+60000}
+    }
+  })
+  const r = await callTool(s,token,'alma_cancel_watch',{task_id:'one'})
+  assert.equal(r.dropped,1)
+  assert.equal(r.agent_stopped,false)
+  assert.deepEqual(await s.store.read(state => [state.tasks.one.status,state.watcherOutbox.one.status,state.tasks.two.status,state.watcherOutbox.two.status]),['released','dropped','watching','pending'])
+})
+
+test('subscription coverage distinguishes filters, ignores redundant expiries and handles legacy dates', async t => {
+  const { subscriptionStatus } = await import('../core/plugin.mjs')
+  const s = await startNotifyTestServer(t, {})
+  const now = Date.now()
+  await s.store.transaction(state => {
+    state.subscriptions = {
+      a: {name:'dot.event', expiresAt: now+10, secret:'private'},
+      b: {name:'dot.event', arguments:{kind:'chat'}, expiresAt:null},
+      c: {name:'dot.event', filters:{kind:'task_completed'}, expiresAt:new Date(now+86400001).toISOString()},
+      d: {name:'other', expiresAt:null},
+    }
+  })
+  const records = await s.mcp.subscriptionWindows()
+  assert.equal(records.length,3)
+  assert.deepEqual(Object.keys(records[0]).sort(),['expiresAt','kind'])
+  assert.equal(subscriptionStatus(records,now).alerts.length,0)
+  const status = subscriptionStatus(records,now+1)
+  assert.match(status.details,/聊天 本地无期限/)
+  assert.deepEqual(status.alerts.map(x=>x.kind),['task_completed'])
+  assert.equal(subscriptionStatus([],now).label,'未订阅')
+  assert.equal(subscriptionStatus([records[1]],now).label,'部分订阅')
+})
+
+test('subscription reminders coalesce, expire, reset after renewal and stop on dispose', async () => {
+  const { monitorSubscriptions } = await import('../core/plugin.mjs')
+  let now = 1000, end = now + 86400001
+  const notes = [], status = {}
+  const monitor = monitorSubscriptions({
+    status, server:{port:123, mcp:{subscriptionWindows:async()=>[{expiresAt:end}]}},
+    now:()=>now, ui:{showNotification:text=>notes.push(text)},logger:console,
+  })
+  try {
+    await monitor.refresh()
+    assert.equal(notes.length,0)
+    now++
+    await Promise.all([monitor.refresh(),monitor.refresh()])
+    await monitor.refresh()
+    assert.equal(notes.length,1)
+    assert.match(notes[0],/聊天.*完工通知/)
+    now = end
+    await monitor.refresh()
+    await monitor.refresh()
+    assert.equal(notes.length,2)
+    assert.match(status.text,/已过期/)
+    end = null
+    await monitor.refresh()
+    assert.match(status.tooltip,/本地无期限/)
+    end = now+100
+    await monitor.refresh()
+    assert.equal(notes.length,3)
+    monitor.dispose()
+    now = end
+    await monitor.refresh()
+    assert.equal(notes.length,3)
+  } finally { monitor.dispose() }
+})
+
+test('mixed request keeps original text and valid images, marks unreadable slots without exposing their source', async t => {
+  const events = []
+  const server = await startNotifyTestServer(t, { webhookTransport:fakeWebhookTransport(events) })
+  const {token} = await seedClient(server)
+  const send = content => fetch(server.baseUrl + '/v1/chat/completions', {
+    method:'POST', headers:{authorization:'Bearer '+server.localApiKey, 'content-type':'application/json'},
+    body:JSON.stringify({stream:true,messages:[{role:'user',content}]})
+  })
+  const png = {type:'image_url',image_url:{url:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lD0AAAAASUVORK5CYII='}}
+  const bad = {type:'image_url',image_url:{url:'data:image/png;base64,'+Buffer.from('private_image_content').toString('base64')}}
+  const prompt = {type:'text',text:'比较两个截图'}
+  for (const images of [[png,bad],[bad]]) {
+    const response = await send([prompt,...images])
+    assert.equal(response.status,200)
+    const {event:{data}, body} = events.at(-1)
+    assert.equal(data.text,prompt.text)
+    assert.equal(data.attachments.length,images.length)
+    const missing = data.attachments.at(-1)
+    assert.deepEqual(missing,{kind:'image', unavailable:true, position:images.length})
+    assert.match(data.hint,/unavailable/)
+    assert.ok(!body.includes('private_image_content') && !body.includes('base64,'))
+    const inbox = await callTool(server,token,'dot_read_inbox',{request_id:data.request_id})
+    assert.deepEqual(inbox.attachments.at(-1),missing)
+    if (images.length === 2) {
+      const args = {request_id:data.request_id,attachment_id:data.attachments[0].attachment_id}
+      const read = resultOf(await mcp(server,token,'tools/call',{name:'dot_read_attachment',arguments:args}))
+      assert.equal(read.content[0].type,'image')
+    }
+    await callTool(server,token,'dot_reply',{request_id:data.request_id,text:'请补发缺失的图'})
+    await readSse(response)
+  }
+  assert.ok((await send([bad])).status >= 400)
+  assert.ok((await send([prompt,{type:'file',file:{file_id:'unavailable'}}])).status >= 400)
+  assert.equal(events.length,2)
+})
+
+test('MCP tools/call always returns an integer JSON-RPC error code when tools throw string error codes', async t => {
+  const server = await startNotifyTestServer(t, { webhookTransport: fakeWebhookTransport([]) })
+  const { token } = await seedClient(server, { subscription: false })
+  const missing = await mcp(server, token, 'tools/call', {
+    name: 'dot_read_attachment',
+    arguments: { request_id: 'req_missing_1234', attachment_id: 'att_missing_1234' },
+  })
+  assert.equal(missing.status, 200)
+  assert.equal(Number.isInteger(missing.body?.error?.code), true)
+  assert.equal(missing.body?.error?.code, -32603)
+  assert.equal(missing.body?.error?.data?.code, 'attachment_not_found')
+
+  const blocked = await mcp(server, token, 'tools/call', {
+    name: 'alma_send_file',
+    arguments: { thread_id: 'thread_123456', file: { download_url: 'https://198.18.0.105/a.png', file_id: 'file_1' } },
+  })
+  assert.equal(blocked.status, 200)
+  assert.equal(Number.isInteger(blocked.body?.error?.code), true)
+  assert.equal(blocked.body?.error?.code, -32603)
+  assert.equal(blocked.body?.error?.data?.code, 'private_address')
 })

@@ -8,6 +8,8 @@ const CODE_TTL = 5 * 60 * 1000
 const ACCESS_TTL = 60 * 60 * 1000
 const REFRESH_TTL = 30 * 24 * 60 * 60 * 1000
 const FORM_TTL = 5 * 60 * 1000
+const DEFAULT_SUBSCRIPTION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const SECRET_ROTATION_GRACE_MS = 5 * 60 * 1000
 
 function random(bytes = 32) { return crypto.randomBytes(bytes).toString('base64url') }
 function hash(value) { return crypto.createHash('sha256').update(String(value)).digest('hex') }
@@ -22,7 +24,10 @@ function json(res, status, body, headers = {}) {
   res.end(text)
 }
 function rpcResult(id, result) { return { jsonrpc: '2.0', id, result } }
-function rpcError(id, code, message, data) { return { jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : {}) } } }
+function rpcError(id, code, message, data) {
+  const numericCode = Number.isInteger(code) ? code : -32603
+  return { jsonrpc: '2.0', id: id ?? null, error: { code: numericCode, message, ...(data ? { data } : {}) } }
+}
 function safeString(value, max = 2048) { return typeof value === 'string' && value.length <= max }
 function stripTrailingSlash(value) { return String(value || '').replace(/\/+$/, '') }
 function resourceMatches(given, baseUrl) {
@@ -62,11 +67,89 @@ function scopeValid(value) {
   const parts = currentScopes(value).split(' ')
   return parts.every((part) => /^[A-Za-z0-9._:-]{1,80}$/.test(part))
 }
+function invalidSubscription(message) { return Object.assign(new Error(message), { rpcCode: -32602 }) }
+export function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map((entry) => canonicalJson(entry)).join(',')}]`
+  const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort()
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`
+}
+function parseSubscriptionFilters(params) {
+  if (params.arguments == null) return {}
+  if (typeof params.arguments !== 'object' || Array.isArray(params.arguments)) throw invalidSubscription('Invalid subscription arguments')
+  for (const key of Object.keys(params.arguments)) {
+    if (key !== 'kind') throw invalidSubscription(`Unsupported dot.event filter: ${key}`)
+  }
+  if (params.arguments.kind === undefined) return {}
+  if (!['chat', 'task_completed'].includes(params.arguments.kind)) throw invalidSubscription('Invalid dot.event kind filter')
+  return { kind: params.arguments.kind }
+}
+function storedFilters(sub) {
+  const source = sub?.filters ?? sub?.arguments
+  return source && typeof source === 'object' && !Array.isArray(source) && typeof source.kind === 'string' ? { kind: source.kind } : {}
+}
+export function deterministicSubscriptionId({ clientId, principal, callbackUrl, url, name = EVENT, filters, arguments: args } = {}) {
+  const key = { principal: principal ?? clientId ?? '', url: url ?? callbackUrl ?? '', name, arguments: filters ?? args ?? {} }
+  return `sub_${hash(canonicalJson(key)).slice(0, 24)}`
+}
+export const subscriptionIdFor = deterministicSubscriptionId
+function findSubscription(state, clientId, callbackUrl, filters) {
+  const wanted = canonicalJson(filters)
+  return Object.values(state.subscriptions || {}).find((sub) => sub.clientId === clientId && sub.name === EVENT && sub.callbackUrl === callbackUrl && canonicalJson(storedFilters(sub)) === wanted)
+}
+function resolveRequestedTtlMs(params) {
+  const present = []
+  if (Object.hasOwn(params, 'ttlMs')) present.push(params.ttlMs)
+  if (params.delivery && typeof params.delivery === 'object' && !Array.isArray(params.delivery) && Object.hasOwn(params.delivery, 'ttlMs')) present.push(params.delivery.ttlMs)
+  if (!present.length) return undefined
+  const [first] = present
+  if (present.some((value) => canonicalJson(value) !== canonicalJson(first))) throw invalidSubscription('Invalid ttlMs')
+  if (first === null) return null
+  if (typeof first !== 'number' || !Number.isSafeInteger(first) || first < 1 || first > 8640000000000000 - Date.now() - 60000) throw invalidSubscription('Invalid ttlMs')
+  return first
+}
+function subscriptionExpiresAtMs(sub) {
+  if (sub.expiresAt === null) return null
+  if (typeof sub.expiresAt === 'number') return sub.expiresAt
+  if (typeof sub.expiresAt === 'string') return Date.parse(sub.expiresAt)
+  return undefined
+}
+function isActiveSubscription(sub, nowMs) {
+  const expiresAt = subscriptionExpiresAtMs(sub)
+  return expiresAt === null || (Number.isFinite(expiresAt) && expiresAt > nowMs)
+}
+function rotationEntries(sub, nowMs) {
+  const entries = []
+  const push = (secret, expiresAt) => {
+    if (typeof secret !== 'string' || !secret) return
+    if (expiresAt != null && expiresAt <= nowMs) return
+    if (!entries.some((entry) => entry.secret === secret)) entries.push({ secret, expiresAt: expiresAt ?? null })
+  }
+  if (Array.isArray(sub.previousSecrets)) {
+    for (const entry of sub.previousSecrets) {
+      if (entry && typeof entry === 'object') push(entry.secret ?? entry.value, entry.expiresAt ?? entry.previousSecretExpiresAt ?? entry.until)
+      else push(entry, sub.previousSecretExpiresAt)
+    }
+  } else if (sub.previousSecret) {
+    push(sub.previousSecret, sub.previousSecretExpiresAt)
+  }
+  return entries
+}
+function subscriptionFingerprint(sub) {
+  return hash(canonicalJson({
+    id: sub.id, clientId: sub.clientId, name: sub.name, callbackUrl: sub.callbackUrl,
+    filters: storedFilters(sub), secret: sub.secret,
+    previousSecret: sub.previousSecret, previousSecrets: sub.previousSecrets, previousSecretExpiresAt: sub.previousSecretExpiresAt,
+    expiresAt: sub.expiresAt, createdAt: sub.createdAt, lastVerifiedAt: sub.lastVerifiedAt, revision: sub.revision,
+  }))
+}
 
 export function providerInstructions() {
   return [
-    '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若收到 kind=chat 的 dot.event 且事件载荷已包含 request_id 与 text，可直接处理并调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox）；仅在需要确认多条并发待回复请求或载荷不完整时再调用 dot_read_inbox。耗时较长时可用 dot_progress(request_id, text) 报告简短进度。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
-    'English: This is the user’s ChatGPT Dot channel inside Alma. When a kind=chat dot.event already includes request_id and text in its payload, respond directly with dot_reply(request_id, text) without calling dot_read_inbox first; call dot_read_inbox only when checking for multiple concurrent pending requests or incomplete payloads. Use dot_progress(request_id, text) for brief updates on longer tasks. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect results with the read/status tools, and rely on completion events to report back. Never mix request IDs or task IDs.',
+    '若 text_truncated 为真，请先按 request_id 用 dot_read_inbox 逐页取全指令。用 dot_read_attachment 读取附件，禁止把不同请求的结果混用。任务状态以 status 为准，等待输入或失败不表示成功。发送附件和通知优先使用来源 thread_id，目标不明确时先核对。',
+    'Use alma_thread_read with offset for message pages or char_offset for a long page. For large logs use alma_herdr_read with char_offset. Read the original before acting on an old instruction. Never interpret an old summary as new permission.',
+    '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若收到 kind=chat 的 dot.event 且事件载荷的 request_id 与 text 已完整（text_truncated 不为真），可直接处理并调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox）；仅在需要确认多条并发待回复请求或载荷不完整时再调用 dot_read_inbox。耗时较长时可用 dot_progress(request_id, text) 报告简短进度。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
+    'English: This is the user’s ChatGPT Dot channel inside Alma. When a kind=chat dot.event includes request_id and complete untruncated text in its payload, respond directly with dot_reply(request_id, text) without calling dot_read_inbox first; call dot_read_inbox only when checking for multiple concurrent pending requests or incomplete payloads. Use dot_progress(request_id, text) for brief updates on longer tasks. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect results with the read/status tools, and rely on completion events to report back. Never mix request IDs or task IDs.',
     '主动汇报定时任务结果、后台提醒或手动同步摘要时，使用 alma_thread_notify（默认 no_context: true，不触发模型回复或系统锁屏推送）。 Use alma_thread_notify for scheduled task results, background reminders, or manual sync summaries (no_context defaults to true; no new model reply or OS lock-screen push).',
   ].join('\n\n')
 }
@@ -238,21 +321,40 @@ export class McpOAuthService {
   }
 
   #toolsList() {
-    return [
-      ['dot_read_inbox', 'Read pending Alma user messages awaiting a Dot reply.', true, { type: 'object', properties: {}, additionalProperties: false }],
+    const str = { type: 'string' }
+    const offset = { type: 'integer', minimum: 0 }
+    const count = { type: 'integer', minimum: 1 }
+    const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
+    const file = schema({ download_url: str, file_id: str, mime_type: str, file_name: str }, ['download_url', 'file_id'])
+    const definitions = [
+      ['dot_read_attachment', 'Read a staged image or file. File offsets are bytes. Follow next_offset for chunks.', true,
+        schema({ request_id: str, attachment_id: str, offset, limit: count }, ['request_id', 'attachment_id'])],
+      ['alma_send_file', 'Deliver one ChatGPT file or original image to the intended Alma thread. Confirm the destination.', false,
+        schema({ thread_id: str, file, caption: str }, ['thread_id', 'file'])],
+      ['dot_cancel_request', 'Cancel local delivery of one chat request. This does not stop a cloud task.', false,
+        schema({ request_id: str }, ['request_id'])],
+      ['dot_retry_reply', 'Retry a pending reply to its original thread. Check delivery status first.', false, schema({ request_id: str }, ['request_id'])],
+      ['dot_delivery_status', 'Check pending deliveries and watcher health.', true, schema({})],
+      ['alma_read_message', 'Read a specific message on the active path with role and timestamp. Follow next_char_offset for long messages.', true,
+        schema({ thread_id: str, message_id: str, char_offset: offset, max_chars: count }, ['thread_id', 'message_id'])],
+      ['alma_thread_search', 'Search within a single thread. Read the original message before relying on a snippet.', true,
+        schema({ thread_id: str, query: str }, ['thread_id', 'query'])],
+      ['dot_read_inbox', 'List requests, or read one by request_id and follow next_offset for full instructions.', true,
+        schema({ request_id: str, offset, limit: count })],
       ['dot_progress', 'Send a brief progress update to one waiting Alma chat request.', false, { type: 'object', properties: { request_id: { type: 'string' }, text: { type: 'string', maxLength: 1000 } }, required: ['request_id', 'text'], additionalProperties: false }],
       ['dot_reply', 'Return the final response to one waiting Alma chat request.', false, { type: 'object', properties: { request_id: { type: 'string' }, text: { type: 'string', maxLength: 100000 } }, required: ['request_id', 'text'], additionalProperties: false }],
       ['alma_list_workspaces', 'List Herdr workspaces and active chats.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_models', 'List Alma providers and models.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_herdr_dispatch', 'Start a Herdr coding task in a workspace or folder.', false, { type: 'object', properties: { workspace: { type: 'string' }, cwd: { type: 'string' }, agent: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, title: { type: 'string' }, task: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['agent', 'task'], additionalProperties: false }],
       ['alma_herdr_send', 'Send follow-up instructions to a Herdr pane.', false, { type: 'object', properties: { pane: { type: 'string' }, task: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['pane', 'task'], additionalProperties: false }],
-      ['alma_herdr_read', 'Read recent output from a Herdr pane.', true, { type: 'object', properties: { pane: { type: 'string' }, lines: { type: 'integer', minimum: 1, maximum: 500 } }, required: ['pane'], additionalProperties: false }],
+      ['alma_herdr_read', 'Read last N available pane lines, optionally select 1-based inclusive range or literal query. For export follow next_char_offset with same snapshot and options. Older history may be unavailable.', true, schema({ pane: str, lines: count, query: str, start_line: count, end_line: count, snapshot: str }, ['pane'])],
+      ['alma_cancel_watch', 'Stop one completion watch and future notification retries. Does not stop the agent or recall in-flight events.', false, schema({ task_id: str }, ['task_id'])],
       ['alma_thread_dispatch', 'Spawn a new Alma thread or send a prompt to an existing one.', false, { type: 'object', properties: { title: { type: 'string' }, thread_id: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, prompt: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['prompt'], additionalProperties: false }],
-      ['alma_thread_notify', 'Post a visible notice into an authorized Alma thread (such as a bound Dot DM or dispatched thread) without triggering a model run. Defaults to no_context=true so notices stay out of the next LLM turn unless requested. Delivers via Alma thread sync (not OS push).', false, {
+      ['alma_thread_notify', 'Post a visible notice into a specific Alma thread (pass the originating thread_id unless another target is intended) without triggering a model run. Defaults to no_context=true so notices stay out of the next LLM turn unless requested. Delivers via Alma thread sync (not OS push).', false, {
         type: 'object',
         properties: {
           thread_id: { type: 'string' },
-          text: { type: 'string', minLength: 1, maxLength: 8000 },
+          text: { type: 'string', minLength: 1 },
           no_context: { type: 'boolean', default: true },
           idempotency_key: { type: 'string', maxLength: 128 },
         },
@@ -261,11 +363,24 @@ export class McpOAuthService {
       }],
       ['alma_thread_read', 'Read recent messages from an Alma thread.', true, { type: 'object', properties: { thread_id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['thread_id'], additionalProperties: false }],
       ['alma_task_status', 'Inspect task completion watches and deduplication rounds.', true, { type: 'object', properties: { task_id: { type: 'string' } }, additionalProperties: false }],
-    ].map(([name, description, readOnly, inputSchema]) => ({ name, description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: !readOnly, idempotentHint: readOnly } }))
+    ]
+    return definitions.map(([name, description, readOnly, inputSchema]) => {
+      if (name === 'alma_thread_read' || name === 'alma_herdr_read') {
+        Object.assign(inputSchema.properties, { offset, char_offset: offset, max_chars: count })
+      }
+      if (name.startsWith('alma_') && !['alma_cancel_watch', 'alma_task_status', 'alma_send_file', 'alma_read_message'].includes(name)) {
+        inputSchema.properties.timeout_ms = count
+      }
+      return {
+        name, description, inputSchema,
+        ...(name === 'alma_send_file' ? { _meta: { 'openai/fileParams': ['file'] } } : {}),
+        annotations: { readOnlyHint: readOnly, destructiveHint: name === 'dot_cancel_request' || name === 'alma_cancel_watch', openWorldHint: !readOnly, idempotentHint: readOnly },
+      }
+    })
   }
 
   async #callTool(name, args, client) {
-    const handler = this.tools[name]
+    const handler = Object.hasOwn(this.tools, name) ? this.tools[name] : undefined
     if (typeof handler !== 'function') throw Object.assign(new Error('Unknown or unavailable tool'), { code: -32601 })
     return handler(args || {}, { clientId: client.clientId, resource: client.resource })
   }
@@ -288,7 +403,7 @@ export class McpOAuthService {
     })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
-      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.1.0' }, instructions: this.instructions }))
+      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.2.4' }, instructions: this.instructions }))
     }
     if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))
@@ -297,9 +412,16 @@ export class McpOAuthService {
       if (typeof params.name !== 'string') return json(res, 200, rpcError(id, -32602, 'Invalid tool name'))
       try {
         const value = await this.#callTool(params.name, params.arguments || {}, client)
+        if (params.name === 'dot_read_attachment' && Array.isArray(value?.content)) {
+          const { content, data_base64, ...metadata } = value
+          return json(res, 200, rpcResult(id, { content, structuredContent: metadata }))
+        }
         return json(res, 200, rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value }))
       } catch (error) {
-        return json(res, 200, rpcError(id, error.code || -32603, error.message || 'Tool failed'))
+        const rpcCode = Number.isInteger(error?.rpcCode) ? error.rpcCode
+          : (Number.isInteger(error?.code) ? error.code : -32603)
+        const data = typeof error?.code === 'string' && error.code ? { code: error.code } : undefined
+        return json(res, 200, rpcError(id, rpcCode, error?.message || 'Tool failed', data))
       }
     }
     if (message.method === 'events/list') return json(res, 200, rpcResult(id, { events: [this.#eventDefinition()] }))
@@ -323,7 +445,6 @@ export class McpOAuthService {
         type: 'object',
         properties: {
           kind: { type: 'string', enum: ['chat', 'task_completed'] },
-          request_id: { type: 'string' }, thread_id: { type: 'string' }, task_id: { type: 'string' },
         },
         additionalProperties: false,
       },
@@ -332,6 +453,11 @@ export class McpOAuthService {
         properties: {
           kind: { type: 'string', enum: ['chat', 'task_completed'] },
           request_id: { type: 'string' }, thread_id: { type: 'string' }, task_id: { type: 'string' },
+          text_length: { type: 'integer' }, text_truncated: { type: 'boolean' }, recent_truncated: { type: 'boolean' },
+          total_messages: { type: 'integer' }, omitted_messages: { type: 'integer' }, omitted_system_messages: { type: 'integer' },
+          truncated: { type: 'boolean' }, base64_omitted: { type: 'boolean' }, has_images: { type: 'boolean' },
+          attachments: { type: 'array', items: { type: 'object' } }, attachment_count: { type: 'integer' },
+          attachments_truncated: { type: 'boolean' }, image_count: { type: 'integer' },
           from: { type: 'string' }, text: { type: 'string' }, recent: { type: 'string' },
           status: { type: 'string' }, summary: { type: 'string' }, hint: { type: 'string' }, created_at: { type: 'string' },
         },
@@ -342,28 +468,19 @@ export class McpOAuthService {
 
   async #subscribe(params, client) {
     if (params.name !== EVENT || params.delivery?.mode !== 'webhook' || typeof params.delivery.url !== 'string') throw Object.assign(new Error('Invalid subscription request'), { rpcCode: -32602 })
-    let filters = {}
-    if (params.arguments != null) {
-      if (typeof params.arguments !== 'object' || Array.isArray(params.arguments)) throw Object.assign(new Error('Invalid subscription arguments'), { rpcCode: -32602 })
-      const keys = Object.keys(params.arguments)
-      for (const key of keys) {
-        if (key !== 'kind') throw Object.assign(new Error(`Unsupported dot.event filter: ${key}`), { rpcCode: -32602 })
-      }
-      if (params.arguments.kind !== undefined) {
-        if (!['chat', 'task_completed'].includes(params.arguments.kind)) throw Object.assign(new Error('Invalid dot.event kind filter'), { rpcCode: -32602 })
-        filters = { kind: params.arguments.kind }
-      }
-    }
+    const filters = parseSubscriptionFilters(params)
+    const ttlMs = resolveRequestedTtlMs(params)
     const secret = params.delivery.secret
     if (!parseWebhookSecret(secret)) throw Object.assign(new Error('Invalid webhook signing secret'), { rpcCode: -32602 })
     try { await this.callbackValidator(params.delivery.url) }
     catch (error) { throw Object.assign(new Error('Webhook callback URL is not allowed'), { rpcCode: -32602, data: { reason: error.code || 'invalid_url' } }) }
-    const existing = await this.store.read((state) => Object.values(state.subscriptions).find((sub) => sub.clientId === client.clientId && sub.name === EVENT && sub.callbackUrl === params.delivery.url))
-    const subId = existing?.id || `sub_${random(18)}`
+    const deterministicId = deterministicSubscriptionId({ clientId: client.clientId, callbackUrl: params.delivery.url, name: EVENT, filters })
+    const existing = await this.store.read((state) => findSubscription(state, client.clientId, params.delivery.url, filters))
+    const candidateId = typeof existing?.id === 'string' && existing.id ? existing.id : deterministicId
     const challenge = random(24)
     let verifyResult
     try {
-      verifyResult = await postSignedWebhook({ callbackUrl: params.delivery.url, secret, subscriptionId: subId, event: { type: 'verification', challenge }, transport: this.webhookTransport })
+      verifyResult = await postSignedWebhook({ callbackUrl: params.delivery.url, secret, subscriptionId: candidateId, event: { type: 'verification', challenge }, transport: this.webhookTransport })
     } catch (error) { verifyResult = { ok: false, status: 0, reason: error.code === 'timeout' ? 'timeout' : 'unreachable' } }
     let echoed = ''
     try { echoed = JSON.parse(verifyResult.body || '{}').challenge || '' } catch {}
@@ -371,42 +488,85 @@ export class McpOAuthService {
       const reason = verifyResult.reason === 'timeout' ? 'timeout' : verifyResult.status ? 'challenge_failed' : 'unreachable'
       throw Object.assign(new Error('Webhook callback verification failed'), { rpcCode: -32015, data: { reason } })
     }
-    const nowMs = this.now()
-    const nowIso = new Date(nowMs).toISOString()
-    const expiresAt = nowMs + 7 * 24 * 60 * 60 * 1000
-    await this.store.transaction((state) => {
-      state.subscriptions[subId] = { id: subId, clientId: client.clientId, name: EVENT, filters, callbackUrl: params.delivery.url, secret, createdAt: existing?.createdAt || nowIso, expiresAt, lastVerifiedAt: nowIso }
+    const saved = await this.store.transaction((state) => {
+      const nowMs = this.now()
+      const nowIso = new Date(nowMs).toISOString()
+      // Re-resolve inside the transaction: a concurrent subscribe may have
+      // created or rotated this subscription while verification was in flight.
+      const current = findSubscription(state, client.clientId, params.delivery.url, filters)
+      const subId = current?.id || deterministicId
+      const expiresAt = ttlMs === null ? null : nowMs + (ttlMs ?? DEFAULT_SUBSCRIPTION_TTL_MS)
+      let previousEntries = []
+      if (current?.secret && current.secret !== secret) {
+        previousEntries = [{ secret: current.secret, expiresAt: nowMs + SECRET_ROTATION_GRACE_MS }]
+      } else if (current) {
+        previousEntries = rotationEntries(current, nowMs).filter((entry) => entry.secret !== secret)
+      }
+      const record = {
+        id: subId, clientId: client.clientId, name: EVENT, filters, arguments: { ...filters },
+        callbackUrl: params.delivery.url, secret,
+        createdAt: current?.createdAt || existing?.createdAt || nowIso,
+        expiresAt, lastVerifiedAt: nowIso, revision: random(16),
+      }
+      if (previousEntries.length === 1) {
+        record.previousSecret = previousEntries[0].secret
+        record.previousSecretExpiresAt = previousEntries[0].expiresAt
+      } else if (previousEntries.length > 1) {
+        record.previousSecrets = previousEntries
+      }
+      state.subscriptions[subId] = record
+      return record
     })
-    return { id: subId, refreshBefore: new Date(expiresAt).toISOString(), cursor: null, truncated: false }
+    return { id: saved.id, refreshBefore: saved.expiresAt === null ? null : new Date(saved.expiresAt).toISOString(), cursor: null, truncated: false }
   }
 
   async #unsubscribe(params, client) {
-    const id = params.id || params.subscriptionId
+    const id = typeof params.id === 'string' ? params.id : typeof params.subscriptionId === 'string' ? params.subscriptionId : null
+    const url = typeof params.delivery?.url === 'string' ? params.delivery.url : null
+    const hasCanonical = params.name === EVENT && url
+    let filters = null
+    let filtersValid = true
+    if (hasCanonical || params.arguments != null || url) {
+      try { filters = parseSubscriptionFilters(params) } catch { filtersValid = false }
+    }
     let removed = false
+    let removedId
     await this.store.transaction((state) => {
-      let targetId = typeof id === 'string' ? id : null
-      if (!targetId && params.name === EVENT && typeof params.delivery?.url === 'string') {
-        targetId = Object.values(state.subscriptions).find((sub) => sub.clientId === client.clientId && sub.name === EVENT && sub.callbackUrl === params.delivery.url)?.id || null
+      let target = null
+      if (hasCanonical) {
+        if (filtersValid) target = findSubscription(state, client.clientId, url, filters) || null
+      } else if (id) {
+        const sub = state.subscriptions[id]
+        if (sub && sub.clientId === client.clientId) target = sub
+      } else if (url && filtersValid) {
+        target = params.arguments != null
+          ? findSubscription(state, client.clientId, url, filters) || null
+          : Object.values(state.subscriptions || {}).find((sub) => sub.clientId === client.clientId && sub.name === EVENT && sub.callbackUrl === url) || null
       }
-      const sub = targetId ? state.subscriptions[targetId] : null
-      if (sub && sub.clientId === client.clientId) { delete state.subscriptions[targetId]; removed = true }
+      if (target) { removedId = target.id; delete state.subscriptions[target.id]; removed = true }
     })
+    if (removedId) await this.onUnsubscribe?.(removedId)
     return { ok: true, removed }
   }
 
+  async subscriptionWindows() {
+    return this.store.read(state => Object.values(state.subscriptions || {})
+      .filter(sub => sub?.name === EVENT)
+      .map(sub => ({ kind: storedFilters(sub).kind, expiresAt: subscriptionExpiresAtMs(sub) })))
+  }
   async hasActiveSubscriptions(kind) { return (await this.activeSubscriptions(kind)).length > 0 }
   async activeSubscriptions(kind) {
     const nowMs = this.now()
-    return this.store.read((state) => Object.values(state.subscriptions).filter((sub) => sub.name === EVENT && sub.expiresAt > nowMs && (!kind || !sub.filters?.kind || sub.filters.kind === kind)))
+    return this.store.read((state) => Object.values(state.subscriptions || {}).filter((sub) => sub.name === EVENT && isActiveSubscription(sub, nowMs) && (!kind || !storedFilters(sub).kind || storedFilters(sub).kind === kind)))
   }
 
-  async publishEvent(payload, { t0Mono } = {}) {
+  async publishEvent(payload, { t0Mono, stableEventId, subscriptionIds } = {}) {
     const kind = payload?.kind
     if (!['chat', 'task_completed'].includes(kind)) throw new TypeError('dot.event kind must be chat or task_completed')
     const nowIso = new Date(this.now()).toISOString()
-    const eventId = `evt_${random(18)}`
+    const eventId = stableEventId || `evt_${random(18)}`
     const event = { eventId, name: EVENT, timestamp: nowIso, data: { ...payload, kind, created_at: payload.created_at || nowIso }, cursor: null }
-    const subscriptions = await this.activeSubscriptions(kind)
+    const subscriptions = (await this.activeSubscriptions(kind)).filter(sub => !subscriptionIds || subscriptionIds.includes(sub.id))
     const postStartMono = this.telemetry?.nowMono()
     this.telemetry?.markWebhookStart({
       eventId,
@@ -417,13 +577,25 @@ export class McpOAuthService {
       postStartMono,
     })
     const results = await Promise.all(subscriptions.map(async (sub) => {
+      const fingerprint = subscriptionFingerprint(sub)
       const result = await deliverWithRetry({
         callbackUrl: sub.callbackUrl,
         secret: sub.secret,
+        previousSecrets: rotationEntries(sub, this.now()),
         subscriptionId: sub.id,
         event,
         transport: this.webhookTransport,
-        onGone: async (id) => this.store.transaction((state) => { delete state.subscriptions[id] }),
+        // A 410 for this snapshot must not delete a subscription that was
+        // refreshed or rotated while delivery/retry was in flight.
+        onGone: async (id) => {
+          const removed = await this.store.transaction((state) => {
+            const current = state.subscriptions[id]
+            if (!current || subscriptionFingerprint(current) !== fingerprint) return false
+            delete state.subscriptions[id]
+            return true
+          })
+          if (removed) await this.onUnsubscribe?.(id)
+        },
       })
       return { id: sub.id, ...result }
     }))

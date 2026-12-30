@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.1.0",
+  "version": "0.2.4",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -44,10 +44,9 @@
         },
         "replyTimeoutSec": {
           "type": "number",
-          "default": 240,
-          "minimum": 10,
-          "maximum": 1800,
-          "description": "Maximum time Alma waits for Dot to reply to one chat request."
+          "default": 0,
+          "minimum": 0,
+          "description": "Optional reply deadline in seconds. Zero waits until cancellation or delivery."
         },
         "pollIntervalMs": {
           "type": "number",
@@ -70,7 +69,7 @@
           "type": "array",
           "items": { "type": "string" },
           "default": [],
-          "description": "Alma thread IDs explicitly allowed to receive ChatGPT Dot notices. The first is used if no default is configured."
+          "description": "Legacy fallback targets. The first is used when no default is configured. Explicit thread IDs are not restricted by this list."
         },
         "enabled": {
           "type": "boolean",

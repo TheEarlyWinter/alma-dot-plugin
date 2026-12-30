@@ -21,7 +21,7 @@ ChatGPT Dot is a persistent cloud agent with its own memory, cloud workspace, an
 | Capability | How it works |
 | --- | --- |
 | **Chat with Dot inside Alma** | Registers `plugin:alma-dot-plugin:chatgpt-dot:dot` as a native OpenAI-compatible model (and optional 1:1 personal bot). Sending a message pushes a signed `dot.event (kind=chat)` webhook to wake your cloud Dot; Dot streams progress via `dot_progress` and replies via `dot_reply`. |
-| **Orchestrate Alma / Herdr from Dot** | Exposes 9 local orchestration MCP tools so Dot can list models/workspaces, launch Herdr coding sessions or Alma threads on external models, inspect outputs, request revisions, and post notices in authorized Alma threads — whether you talk to Dot in **Alma** or in **ChatGPT**. |
+| **Orchestrate Alma / Herdr from Dot** | Exposes 20 MCP tools so Dot can list models/workspaces, launch Herdr coding sessions or Alma threads on external models, inspect outputs, request revisions, and post notices in authorized Alma threads — whether you talk to Dot in **Alma** or in **ChatGPT**. |
 | **Event-driven completion wakeup** | Watches registered Alma threads (`chat.message.didReceive` / `chat.subagent.didComplete`) and Herdr panes (`working -> done`), deduplicates by `(task_id, round)`, and pushes `dot.event (kind=task_completed)` to wake Dot for automated review with zero idle polling. |
 | **100% official OpenAI protocol** | Implements OAuth 2.1 (PKCE `S256`, Dynamic Client Registration, RFC 9207 `iss`, rotating refresh tokens), MCP `2025-06-18` over HTTP, and OpenAI MCP Events with Standard Webhooks (`HMAC-SHA256`) challenge verification. |
 | **Zero external dependencies** | Built purely on Node.js built-in modules (`node:http`, `node:https`, `node:crypto`, `node:dns`, `node:child_process`, `node:fs`). |
@@ -141,7 +141,8 @@ curl -i https://dot.example.com/v1/models                               # Expect
 
 ```text
 Please use AlmaDot's MCP Events to subscribe to dot.event (with empty arguments).
-When you receive a kind=chat event whose payload already includes request_id and text, reply directly with dot_reply(request_id, text) without calling dot_read_inbox first (only call dot_read_inbox when checking concurrent pending requests or incomplete payloads). Use dot_progress(request_id, text) for brief updates on longer tasks.
+If supported, explicitly request ttlMs=null for an indefinite subscription.
+When you receive a kind=chat event with complete text, no attachments and a request_id, reply directly with dot_reply(request_id, text) without calling dot_read_inbox first (only call dot_read_inbox when checking concurrent pending requests or incomplete payloads). Use dot_progress(request_id, text) for brief updates on longer tasks.
 When you receive a kind=task_completed event, inspect the result using the matching read/status tool and report back.
 Please subscribe now and confirm.
 ```
@@ -170,6 +171,13 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 
 ---
 
+### Upgrading to 0.2.0
+
+- Rescan the plugin in ChatGPT and verify tool availability. When `text_truncated` is true, use `dot_read_inbox` and follow `next_offset` until the complete instruction is available. Check attachments and context before acting. Pass the user's chosen model and effort.
+- Subscriptions are scoped by filter. An explicit `ttlMs: null` requests indefinite delivery. Omission defaults to seven days. Finite durations are honored. Upgrading does not extend existing grants. Deduplicate by event and task ID, then check `status`. A webhook receipt alone does not establish that Dot reviewed the result.
+- Protect the local state directory. Pending messages, context or undelivered replies are stored in plaintext in `state.json` until completion or cancellation. Files in the adjacent `attachments` directory expire after 30 minutes. Defaults are 20 MiB per file, 10 files and 50 MiB total per request. Resend expired files. Outbound delivery requires a readable file parameter from the client.
+- A dropped stream leaves the request pending. Late answers enter the originating thread's context when its identity is known. CLI calls support `timeout_ms`. Check actual execution status before retrying a timed-out action. Herdr output is limited to retained terminal history.
+
 ## MCP Tools Reference
 
 | Tool | Read-Only | Purpose |
@@ -181,10 +189,18 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 | `alma_list_models` | Yes | List configured Alma providers and available models. |
 | `alma_herdr_dispatch` | No | Launch a new Herdr coding session (`agent`, `workspace`/`cwd`, `model`, `effort`, `task`) and optionally watch for completion. |
 | `alma_herdr_send` | No | Send follow-up instructions or revision requests to an existing Herdr pane. |
-| `alma_herdr_read` | Yes | Read the latest output lines from a Herdr pane (bounded to 1–500 lines). |
+| `alma_herdr_read` | Yes | Read retained output by range or keyword and export pages using snapshot. |
 | `alma_thread_dispatch` | No | Spawn a new Alma thread or continue an existing `thread_id` with optional completion watching. |
 | `alma_thread_notify` | No | Post a visible notice in an authorized Alma thread via Alma thread sync, not OS lock-screen push. Does not start a model run; `no_context` defaults to `true`. |
-| `alma_thread_read` | Yes | Read recent messages from an Alma thread (`--full`, bounded). |
+| `alma_thread_read` | Yes | Read the latest messages by default and page by message or character offset. |
+| `dot_read_attachment` | Yes | Read a staged image or file chunk by request and attachment ID. |
+| `alma_send_file` | No | Send a ChatGPT file to an explicit Alma thread. |
+| `dot_cancel_request` | No | Cancel local delivery only. Cloud tasks require separate controls. |
+| `dot_delivery_status` | Yes | Inspect pending deliveries and watcher health. |
+| `dot_retry_reply` | No | Retry a pending reply to its original thread. |
+| `alma_thread_search` | Yes | Search history within one thread. |
+| `alma_read_message` | Yes | Page through an original message by thread and message ID. |
+| `alma_cancel_watch` | No | Stop a watch and future retries. The agent keeps running. |
 | `alma_task_status` | Yes | Inspect registered completion watches and deduplication status. |
 
 Set `no_context: false` only if the notice should be available on the next model turn. Posting a notice never starts a turn.
@@ -199,14 +215,14 @@ Set `no_context: false` only if the notice should be available on the next model
 | --- | --- | --- |
 | `baseUrl` | `https://dot.example.com` | Public HTTPS issuer URL (must match your ChatGPT MCP connector host without `/mcp`). |
 | `port` | `49725` | Loopback-only (`127.0.0.1`) HTTP listener port. |
-| `replyTimeoutSec` | `240` | Maximum seconds Alma waits for Dot to call `dot_reply` on one turn. |
+| `replyTimeoutSec` | `0` | Optional reply deadline in seconds. Zero disables the deadline. |
 | `pollIntervalMs` | `5000` | Herdr status poll interval (active **only** while watched Herdr tasks exist). |
 | `instantAck` | `true` | Emit an immediate collapsible `reasoning_content` status update in streaming replies once the webhook reaches OpenAI. |
-| `defaultNotifyThreadId` | `""` | Default authorized Alma thread when `alma_thread_notify` omits `thread_id`. |
-| `allowedNotifyThreadIds` | `[]` | Additional authorized thread IDs; the first is used when no default is configured. |
+| `defaultNotifyThreadId` | `""` | Default Alma thread when `alma_thread_notify` omits `thread_id`. |
+| `allowedNotifyThreadIds` | `[]` | Legacy fallback targets. Only the first entry is used. |
 | `enabled` | `true` | Enable or disable the local provider and completion watcher. |
 
-An explicit `thread_id` must match one of these settings, a recently used ChatGPT Dot thread, or a registered Alma task thread. If no `thread_id` or setting is supplied, use the most recently seen Dot thread; if none exists, chat with Dot in the target thread first. Reuse an `idempotency_key` on retries to suppress duplicate notices to the same thread while the key is cached (24 hours, up to 200 entries).
+An explicit `thread_id` can target any valid Alma thread. Pass the origin for task notices. Omission uses the configured default, the first legacy entry, or the sole known Dot thread. Ambiguous destinations are rejected. Long notices are split automatically. Reuse `idempotency_key` on retries.
 
 ### Environment Variables (Optional Overrides)
 

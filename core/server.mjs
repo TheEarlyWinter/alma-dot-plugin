@@ -2,7 +2,10 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { StateStore, defaultStatePath, isNotifyThreadId, latestKnownDotThread } from './state.mjs'
+import { createAttachments } from './attachments.mjs'
+import { checkThread, readMessage } from './thread-page.mjs'
+import { bindOrigins } from './origin.mjs'
+import { StateStore, defaultStatePath, isNotifyThreadId } from './state.mjs'
 import { McpOAuthService } from './mcp-oauth.mjs'
 import { OpenAICompatServer } from './openai-compat.mjs'
 import { CompletionWatcher } from './watcher.mjs'
@@ -30,7 +33,7 @@ export async function createDotServer({
   port = 49725,
   baseUrl = process.env.DOT_PUBLIC_BASE_URL || 'https://dot.example.com',
   statePath = process.env.ALMA_DOT_STATE_PATH || defaultStatePath(),
-  replyTimeoutSec = 240,
+  replyTimeoutSec = 0,
   pollIntervalMs = 5000,
   instantAck = true,
   defaultNotifyThreadId = '',
@@ -39,6 +42,8 @@ export async function createDotServer({
   telemetryEnabled = true,
   localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
   runner = createAlmaRunner(),
+  watcherRunner = runner,
+  attachmentOptions,
   webhookTransport,
   callbackValidator,
   parseHerdrStatus,
@@ -57,7 +62,19 @@ export async function createDotServer({
   let watcher
   let compat
   const mcp = new McpOAuthService({ store, baseUrl: publicBaseUrl, webhookTransport, callbackValidator, telemetry })
+  const origins = bindOrigins(context)
+  const files = createAttachments({ runner, dir: path.join(path.dirname(store.path), 'attachments'), ...attachmentOptions })
+  await files.ready
   compat = new OpenAICompatServer({
+    store,
+    origins,
+    maxBodyBytes: 72 * 1024 * 1024,
+    validateThreadId: isNotifyThreadId,
+    prepareAttachments: async (input) => (await files.prepareAttachments(input)).attachments,
+    deliverReply: async ({ request_id, thread_id, text }) => {
+      if (!isNotifyThreadId(thread_id)) throw new Error('Missing originating thread')
+      return almaTools.alma_thread_notify({ thread_id, text, no_context: false, timeout_ms: 30000, idempotency_key: 'reply.' + request_id })
+    },
     apiKey: localApiKey,
     port: Number(port),
     replyTimeoutSec: Number(replyTimeoutSec),
@@ -70,12 +87,16 @@ export async function createDotServer({
   if (watch) {
     watcher = new CompletionWatcher({
       store,
-      runner,
+      runner: watcherRunner,
+      runStatusCheck: task => checkThread(runner, task),
       context,
       pollIntervalMs: Number(pollIntervalMs),
       ...(parseHerdrStatus ? { parseStatus: parseHerdrStatus } : {}),
-      publishEvent: (event) => mcp.publishEvent(event),
+      publishEvent: (event, options = {}) => mcp.publishEvent(event, {
+        stableEventId: options.eventId, subscriptionIds: options.subscriptionIds,
+      }),
     })
+    mcp.onUnsubscribe = (id) => watcher.markSubscriptionRemoved(id)
     await watcher.start()
   }
   const allowedThreads = Array.isArray(allowedNotifyThreadIds) ? [...allowedNotifyThreadIds] : []
@@ -86,33 +107,52 @@ export async function createDotServer({
         if (!isNotifyThreadId(configured)) throw new Error('Configured notification thread ID is invalid. Check defaultNotifyThreadId and allowedNotifyThreadIds.')
         return configured
       }
-      const recent = await store.read((state) => latestKnownDotThread(state.knownDotThreads))
-      if (recent) return recent
-      throw new Error('No authorized default notification thread. Set defaultNotifyThreadId or allowedNotifyThreadIds, or chat with ChatGPT Dot in the target thread first.')
+      const known = await store.read((state) => Object.keys(state.knownDotThreads || {}))
+      if (known.length === 1 && isNotifyThreadId(known[0])) return known[0]
+      throw new Error('Specify thread_id or set defaultNotifyThreadId. No unambiguous notification target.')
     }
     if (!isNotifyThreadId(requestedThreadId)) throw new TypeError('Invalid thread_id: expected 6–101 letters, digits, underscores or hyphens, starting with a letter or digit.')
-    if (requestedThreadId === defaultNotifyThreadId || allowedThreads.includes(requestedThreadId)) return requestedThreadId
-    const authorized = await store.read((state) => Object.hasOwn(state.knownDotThreads ?? {}, requestedThreadId)
-      || Object.values(state.tasks ?? {}).some((task) => task?.thread_id === requestedThreadId))
-    if (!authorized) throw new Error('Notification thread is not authorized. Configure the thread ID or chat with ChatGPT Dot in the target thread first.')
+    // Explicit targets are authorized by the user's Alma account. No plugin allowlist.
+    if (Object.hasOwn(Object.prototype, requestedThreadId)) throw new Error('Invalid thread_id')
     return requestedThreadId
   }
   const almaTools = createAlmaTools({ runner, watcher, context, store, resolveAuthorizedNotifyThread })
   mcp.setTools({
     ...almaTools,
-    dot_read_inbox: async () => ({ pending: compat.readInbox() }),
+    alma_cancel_watch: async ({ task_id }) => watcher ? watcher.cancelWatch(task_id) : { ok: false, reason: 'watcher_disabled' },
+    alma_read_message: args => readMessage(runner, args),
+    dot_read_inbox: async (args) => compat.readInboxPage(args),
+    dot_read_attachment: async (args) => files.read(args),
+    dot_retry_reply: async ({ request_id }) => compat.retryDelivery(request_id),
+    alma_send_file: async (args) => {
+      if (!args.thread_id) throw new Error('Specify thread_id for the attachment')
+      return files.send({ ...args, thread_id: await resolveAuthorizedNotifyThread(args.thread_id) })
+    },
+    dot_cancel_request: async ({ request_id }) => compat.cancel(request_id),
+    dot_delivery_status: async () => ({
+      pending: compat.listPendingDeliveries().map(({ text, ...metadata }) => metadata),
+      watcher: await watcher?.getWatcherHealth(),
+      undelivered_events: (await watcher?.listPendingEvents())?.length ?? 0,
+    }),
     dot_progress: async ({ request_id, text }) => compat.progress(request_id, text),
     dot_reply: async ({ request_id, text }) => compat.reply(request_id, text),
   })
+  await compat.restore({ deferDelivery: true })
   const server = http.createServer(async (req, res) => {
     let pathname = '/'
     try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
-    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot' })
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.2.4', toolCount: Object.keys(mcp.tools).length })
     if (pathname.startsWith('/v1/')) {
       if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
         return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })
       }
-      return compat.handle(req, res, pathname)
+      try {
+        return await compat.handle(req, res, pathname)
+      } catch {
+        if (!res.headersSent) return json(res, 500, { error: { message: 'Local request handling failed', type: 'server_error' } })
+        res.destroy()
+        return
+      }
     }
     const publicPath = routePath(pathname, basePath)
     try {
@@ -158,7 +198,10 @@ export async function createDotServer({
     },
     async close() {
       if (watcher) await watcher.dispose()
-      compat.close()
+      origins.dispose()
+      await compat.close()
+      await compat.flush()
+      await files.dispose()
       await telemetry.flush()
       if (server.listening) {
         const closed = new Promise((resolve) => server.close(resolve))

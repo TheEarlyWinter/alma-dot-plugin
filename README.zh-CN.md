@@ -21,7 +21,7 @@ ChatGPT Dot 拥有持久化云端记忆、云端电脑与已绑定的各类外�
 | 能力 | 实现方式 |
 | --- | --- |
 | **在 Alma 内直接与 Dot 对话** | 注册原生插件模型 `plugin:alma-dot-plugin:chatgpt-dot:dot`（可再绑成 1:1 专属机器人）。在 Alma 发消息时，插件推送签名 `dot.event (kind=chat)` webhook 唤醒云端 Dot；Dot 通过 `dot_progress` 推送实时进度，最终用 `dot_reply` 写回 Alma 聊天框。 |
-| **由 Dot 指挥本机 Alma / Herdr** | 暴露 9 个本地调度 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出、打回整改，并向获授权的 Alma 线程发送通知。 |
+| **由 Dot 指挥本机 Alma / Herdr** | 提供 20 个 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出、打回整改，并向获授权的 Alma 线程发送通知。 |
 | **事件驱动完工自动唤醒** | 自动监听已登记的 Alma 线程（`chat.message.didReceive` / `chat.subagent.didComplete`）与 Herdr 面板（`working -> done`），按 `(task_id, round)` 严格去重，完工后自动推送 `dot.event (kind=task_completed)` 叫醒 Dot 复审，空闲时零轮询、零额度消耗。 |
 | **100% 官方协议合规** | 完整实现 OAuth 2.1（PKCE `S256`、DCR 动态客户端注册、RFC 9207 `iss`、Refresh Token 轮换）、MCP `2025-06-18` 与 Standard Webhooks（`HMAC-SHA256`）签名及 challenge 校验。 |
 | **零第三方依赖** | 仅使用 Node.js 内置模块（`node:http`、`node:https`、`node:crypto`、`node:dns`、`node:child_process`、`node:fs`），轻量透明、易于审计。 |
@@ -140,7 +140,7 @@ curl -i https://dot.example.com/v1/models                               # 应返
 5. 打开你的 **ChatGPT Dot** 对话框（挂载 `AlmaDot`），发送下面这句话完成事件订阅：
 
 ```text
-请使用 AlmaDot 的 MCP Events 订阅 dot.event 事件（参数留空）。以后收到 kind=chat 的事件时，如果事件载荷里已经包含 request_id 和 text，请直接调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox；仅在需要检查并发待回复队列或载荷不完整时再调 dot_read_inbox），较长任务可用 dot_progress(request_id, text) 汇报简短进度；收到 kind=task_completed 事件时，请用对应的 read/status 工具核验任务结果并汇报。请现在完成订阅并告诉我结果。
+请使用 AlmaDot 的 MCP Events 订阅 dot.event 事件（不限制事件类型，客户端支持时明确请求 ttlMs=null）。以后收到 kind=chat 的事件时，如果事件载荷已有 request_id、正文完整且没有附件，请直接调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox；仅在需要检查并发待回复队列或载荷不完整时再调 dot_read_inbox），较长任务可用 dot_progress(request_id, text) 汇报简短进度；收到 kind=task_completed 事件时，请用对应的 read/status 工具核验任务结果并汇报。请现在完成订阅并告诉我结果。
 ```
 
 ### 5. 可选：在 Alma 中创建专属个人机器人
@@ -167,6 +167,13 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
+### 升级到 0.2.0
+
+- 更新后在 ChatGPT 中重新扫描插件，核对工具列表。事件带有 `text_truncated` 时，先用 `dot_read_inbox` 和 `next_offset` 取全指令。检查附件和上下文后再执行。执行模型及思考档位按用户指示传入。
+- 订阅按过滤参数区分。客户端明确请求 `ttlMs: null` 时可获无期限订阅，省略默认 7 天，指定时长按请求处理。更新不会改变已有到期日。回调成功仅表示接收，不能证明 Dot 已完成复审。按事件 ID 和任务 ID 去重，并核对 `status`。
+- `state.json` 会以明文保存待处理的正文、上下文或待补发回复，直至完成或取消。请保护本地目录。附件暂存于同目录的 `attachments`，有效 30 分钟，默认单件 20 MiB、每次 10 件且合计不超过 50 MiB。附件过期后需重新提供。返回文件依赖客户端提供可读取的文件参数。
+- 关闭回复流会保留待处理请求。正式补发进入原线程上下文。来源不明时不猜测目标。CLI 可指定 `timeout_ms`，超时后应先核实执行状态再决定是否重试。Herdr 读取受终端留存范围限制。
+
 ## MCP 工具清单
 
 | 工具名 | 只读 | 说明 |
@@ -178,10 +185,18 @@ alma bot create "ChatGPT Dot" \
 | `alma_list_models` | 是 | 列出 Alma 已配置的模型提供方与可用模型。 |
 | `alma_herdr_dispatch` | 否 | 在指定工作区/目录拉起 Herdr 编码任务（支持指定 `agent`、`model`、`effort`）并可选开启完工监听。 |
 | `alma_herdr_send` | 否 | 向既有 Herdr 面板发送追问或整改指令。 |
-| `alma_herdr_read` | 是 | 读取 Herdr 面板最新输出（限 1–500 行）。 |
+| `alma_herdr_read` | 是 | 按行范围和关键词读取，带 snapshot 分页导出终端保留的输出。 |
 | `alma_thread_dispatch` | 否 | 创建新的 Alma 线程或向既有 `thread_id` 发送提示词，并可选开启完工监听。 |
 | `alma_thread_notify` | 否 | 通过 Alma 线程同步向已授权的线程写入可见通知，不是系统锁屏推送，也不触发模型回复。`no_context` 默认 `true`。 |
-| `alma_thread_read` | 是 | 读取 Alma 线程近期消息（`--full`，长度受控）。 |
+| `alma_thread_read` | 是 | 默认从最新消息读取，支持按消息和字符分页。 |
+| `dot_read_attachment` | 是 | 按请求和附件 ID 读取图片或分块读取文件。 |
+| `alma_send_file` | 否 | 把 ChatGPT 提供的文件送至明确指定的 Alma 线程。 |
+| `dot_cancel_request` | 否 | 取消本地待回复请求，云端任务需要单独停止。 |
+| `dot_delivery_status` | 是 | 查询待补发回复和监听状态。 |
+| `dot_retry_reply` | 否 | 向原线程重试补发回复。 |
+| `alma_thread_search` | 是 | 在指定线程内搜索历史。 |
+| `alma_read_message` | 是 | 按线程和消息 ID 分页读取原文。 |
+| `alma_cancel_watch` | 否 | 停止指定监听与后续补发，Agent 继续运行。 |
 | `alma_task_status` | 是 | 查询当前已登记任务的监听状态与完工去重游标。 |
 
 仅在希望通知进入下一轮模型上下文时，设 `no_context: false`。发送通知本身不会启动新一轮对话。
@@ -196,14 +211,14 @@ alma bot create "ChatGPT Dot" \
 | --- | --- | --- |
 | `baseUrl` | `https://dot.example.com` | 公网 HTTPS 域名（不含末尾 `/mcp`），需与 ChatGPT MCP 配置一致。 |
 | `port` | `49725` | 仅监听 `127.0.0.1` 的本地端口。 |
-| `replyTimeoutSec` | `240` | Alma 单轮等待 Dot 调用 `dot_reply` 的最大超时秒数。 |
+| `replyTimeoutSec` | `0` | 设为正数可指定等待秒数，0 不限制等待时长。 |
 | `pollIntervalMs` | `5000` | Herdr 状态轮询间隔（**仅当存在监听中的 Herdr 任务时启用**）。 |
 | `instantAck` | `true` | 流式回复中在 webhook 送达 OpenAI 后立即输出可折叠状态提示（`reasoning_content`），减少空等感。 |
-| `defaultNotifyThreadId` | `""` | `alma_thread_notify` 省略 `thread_id` 时使用的默认授权线程。 |
-| `allowedNotifyThreadIds` | `[]` | 额外授权的 Alma 线程 ID；未配置默认线程时用名单首项。 |
+| `defaultNotifyThreadId` | `""` | `alma_thread_notify` 省略 `thread_id` 时使用的默认线程。 |
+| `allowedNotifyThreadIds` | `[]` | 兼容旧设置，仅用首项作为备用目标。 |
 | `enabled` | `true` | 是否启用本地 Provider 与完工监听器。 |
 
-显式指定的 `thread_id` 必须在以上配置中，或是最近用过的 ChatGPT Dot 线程、已登记的 Alma 任务线程。省略 `thread_id` 且未配置时，默认发到最近使用的 Dot 线程；如果还没有，先在目标线程与 Dot 对话一次。重试时复用 `idempotency_key`，可在缓存有效期间避免向同一线程重复发送（24 小时，最多 200 条）。
+显式指定 `thread_id` 可以通知任意有效 Alma 线程。任务通知应传来源 ID。省略时使用配置的默认目标、旧名单首项或唯一已知 Dot 线程，存在歧义时拒绝发送。长通知自动分段。重试请复用 `idempotency_key`。
 
 ### 环境变量（可选）
 

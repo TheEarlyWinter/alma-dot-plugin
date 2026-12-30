@@ -30,19 +30,48 @@ function safeEqual(a, b) {
 }
 
 export function verifyWebhook(secret, headers, body, { nowMs = Date.now(), toleranceSec = 300 } = {}) {
-  const key = parseWebhookSecret(secret)
-  if (!key) return false
+  const keys = (Array.isArray(secret) ? secret : [secret])
+    .map((candidate) => (Buffer.isBuffer(candidate) ? candidate : parseWebhookSecret(candidate)))
+    .filter(Boolean)
+  if (!keys.length) return false
   const id = headers?.['webhook-id'] || headers?.['Webhook-Id']
   const timestamp = headers?.['webhook-timestamp'] || headers?.['Webhook-Timestamp']
   const signature = headers?.['webhook-signature'] || headers?.['Webhook-Signature']
   if (typeof id !== 'string' || typeof timestamp !== 'string' || typeof signature !== 'string') return false
   if (!/^\d+$/.test(timestamp)) return false
   if (Math.abs(Math.floor(nowMs / 1000) - Number(timestamp)) > toleranceSec) return false
-  const expected = signWebhook(key, id, timestamp, body)
-  return signature.split(/\s+/).some((candidate) => {
-    const [version, value] = candidate.split(',', 2)
-    return version === 'v1' && value && safeEqual(`v1,${value}`, expected)
+  const candidates = signature.split(/\s+/).filter(Boolean)
+  return keys.some((key) => {
+    const expected = signWebhook(key, id, timestamp, body)
+    return candidates.some((candidate) => {
+      const [version, value] = candidate.split(',', 2)
+      return version === 'v1' && value && safeEqual(`v1,${value}`, expected)
+    })
   })
+}
+
+function rotationSecretEntries({ secret, previousSecret, previousSecrets, previousSecretExpiresAt }, nowMs) {
+  const entries = []
+  const push = (candidate, expiresAt) => {
+    let value = candidate
+    let candidateExpiresAt = expiresAt
+    if (candidate && typeof candidate === 'object' && !Buffer.isBuffer(candidate)) {
+      value = candidate.secret ?? candidate.value
+      candidateExpiresAt = candidate.expiresAt ?? candidate.previousSecretExpiresAt ?? candidate.until ?? expiresAt
+    }
+    if (typeof value !== 'string' && !Buffer.isBuffer(value)) return
+    if (candidateExpiresAt != null && candidateExpiresAt <= nowMs) return
+    if (!entries.some((entry) => entry === value || (Buffer.isBuffer(entry) && Buffer.isBuffer(value) && entry.equals(value)))) entries.push(value)
+  }
+  push(secret)
+  if (previousSecret !== undefined) push(previousSecret, previousSecretExpiresAt)
+  if (Array.isArray(previousSecrets)) for (const entry of previousSecrets) push(entry)
+  return entries
+}
+
+export function buildWebhookSignature({ secret, previousSecret, previousSecrets, previousSecretExpiresAt, webhookId, timestamp, body, nowMs = Date.now() }) {
+  const secrets = rotationSecretEntries({ secret, previousSecret, previousSecrets, previousSecretExpiresAt }, nowMs)
+  return [...new Set(secrets.map((candidate) => signWebhook(candidate, webhookId, timestamp, body)))].join(' ')
 }
 
 export function isFakeIp(ip) {
@@ -145,16 +174,16 @@ function responseBody(res, maxBytes = 128 * 1024) {
   })
 }
 
-export function postSignedWebhook({ callbackUrl, secret, subscriptionId, event, transport = postHttps }) {
+export function postSignedWebhook({ callbackUrl, secret, previousSecret, previousSecrets, previousSecretExpiresAt, subscriptionId, event, transport = postHttps, nowMs = Date.now() }) {
   const webhookId = event.eventId || `msg_${crypto.randomBytes(16).toString('hex')}`
-  const timestamp = String(Math.floor(Date.now() / 1000))
+  const timestamp = String(Math.floor(nowMs / 1000))
   const body = JSON.stringify(event)
   const headers = {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(body),
     'webhook-id': webhookId,
     'webhook-timestamp': timestamp,
-    'webhook-signature': signWebhook(secret, webhookId, timestamp, body),
+    'webhook-signature': buildWebhookSignature({ secret, previousSecret, previousSecrets, previousSecretExpiresAt, webhookId, timestamp, body, nowMs }),
     'X-MCP-Subscription-Id': subscriptionId,
   }
   return transport({ callbackUrl, body, headers })
@@ -192,12 +221,12 @@ async function postHttps({ callbackUrl, body, headers }) {
   })
 }
 
-export async function deliverWithRetry({ callbackUrl, secret, subscriptionId, event, transport = postHttps, onGone = async () => {}, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+export async function deliverWithRetry({ callbackUrl, secret, previousSecret, previousSecrets, previousSecretExpiresAt, subscriptionId, event, transport = postHttps, onGone = async () => {}, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   const waits = [0, 2000, 4000] // attempts at approximately t=0s, t=2s, and t=6s
   let result
   for (let i = 0; i < waits.length; i++) {
     if (waits[i]) await sleep(waits[i])
-    result = await postSignedWebhook({ callbackUrl, secret, subscriptionId, event, transport })
+    result = await postSignedWebhook({ callbackUrl, secret, previousSecret, previousSecrets, previousSecretExpiresAt, subscriptionId, event, transport })
     if (result.ok) return result
     if (result.status === 410) {
       await onGone(subscriptionId)

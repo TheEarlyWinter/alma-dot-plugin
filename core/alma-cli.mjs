@@ -1,13 +1,51 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import { execFile as nodeExecFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const execFile = promisify(nodeExecFile)
+const NOTICE_PART_LIMIT = 8000
 
 function quotePair(line) { return [...line.matchAll(/"([^"\r\n]+)"/g)].map((m) => m[1]) }
 function exists(file) { try { return fs.statSync(file).isFile() } catch { return false } }
+
+function isTimeoutFailure(error) {
+  if (!error || typeof error !== 'object') return false
+  if (error.code === 'ALMA_CLI_TIMEOUT' || error.code === 'ETIMEDOUT' || error.errno === 'ETIMEDOUT') return true
+  if (error.killed === true && (error.signal === 'SIGTERM' || error.signal === 'SIGKILL')) return true
+  if (error.killed === true && error.code === null) return true
+  return /\b(?:timed?\s*out|timeout)\b/i.test(String(error.message || ''))
+}
+function timeoutAmbiguousError(timeoutMs, cause) {
+  if (cause?.code === 'ALMA_CLI_TIMEOUT' && cause?.ambiguous) return cause
+  const detail = Number.isFinite(timeoutMs) && timeoutMs > 0 ? ` after ${timeoutMs}ms` : ''
+  const error = new Error(`Alma CLI timeout: the command timed out${detail}. The command may already have completed, so the outcome is ambiguous. Do NOT re-dispatch or retry automatically; verify the current state first.`)
+  error.code = 'ALMA_CLI_TIMEOUT'
+  error.ambiguous = true
+  error.timeout = true
+  if (Number.isFinite(timeoutMs)) error.timeoutMs = timeoutMs
+  if (cause !== undefined) error.cause = cause
+  return error
+}
+function normalizeRunnerTimeout(value) {
+  if (value === undefined || value === null || value === '') return 0
+  const number = Number(value)
+  if (!Number.isFinite(number) || number < 0) throw new TypeError('timeoutMs must be a non-negative number')
+  return number
+}
+function timeoutFromParams(params, defaultTimeoutMs) {
+  const raw = params?.timeout_ms
+  if (raw === undefined || raw === null) return defaultTimeoutMs
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value < 1) throw new TypeError('timeout_ms must be a positive integer')
+  return value
+}
+function timeoutOptions(params, defaultTimeoutMs) {
+  const timeoutMs = timeoutFromParams(params, defaultTimeoutMs)
+  return timeoutMs === undefined || timeoutMs === null ? {} : { timeoutMs }
+}
 
 export function resolveAlmaCommand({ env = process.env, platform = process.platform, home = os.homedir(), pathValue = env.PATH || '', existsImpl = exists, readFileImpl = (file) => fs.readFileSync(file, 'utf8') } = {}) {
   const isWin = platform === 'win32'
@@ -47,22 +85,34 @@ export function resolveAlmaCommand({ env = process.env, platform = process.platf
   return { file: 'alma', prefix: [], source: 'PATH' }
 }
 
-export function createAlmaRunner({ execFileImpl = execFile, resolveCommand = resolveAlmaCommand, env = process.env, platform = process.platform, home = os.homedir(), timeoutMs = 180000, maxBuffer = 2 * 1024 * 1024 } = {}) {
+export function createAlmaRunner({ execFileImpl = execFile, resolveCommand = resolveAlmaCommand, env = process.env, platform = process.platform, home = os.homedir(), timeoutMs, maxBuffer = 2 * 1024 * 1024 } = {}) {
   let command
+  let envTimeout = 0
+  try { envTimeout = normalizeRunnerTimeout(env?.ALMA_CLI_TIMEOUT_MS) } catch {}
+  const defaultTimeoutMs = timeoutMs === undefined ? envTimeout : normalizeRunnerTimeout(timeoutMs)
   return async function runAlma(args, options = {}) {
     if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) throw new TypeError('alma CLI arguments must be an array of strings')
     command ||= resolveCommand({ env, platform, home })
     const argv = [...command.prefix, ...args]
     const runEnv = { ...env, ...(options.env || {}) }
-    const result = await execFileImpl(command.file, argv, {
-      cwd: options.cwd,
-      env: runEnv,
-      timeout: options.timeoutMs ?? timeoutMs,
-      maxBuffer: options.maxBuffer ?? maxBuffer,
-      windowsHide: true,
-      shell: false,
-      encoding: 'utf8',
-    })
+    const callTimeout = options.timeout_ms ?? options.timeoutMs
+    const effectiveTimeoutMs = callTimeout === undefined || callTimeout === null ? defaultTimeoutMs : normalizeRunnerTimeout(callTimeout)
+    let result
+    try {
+      result = await execFileImpl(command.file, argv, {
+        cwd: options.cwd,
+        env: runEnv,
+        timeout: effectiveTimeoutMs,
+        maxBuffer: options.maxBuffer ?? maxBuffer,
+        windowsHide: true,
+        shell: false,
+        encoding: 'utf8',
+      })
+    } catch (error) {
+      if (isTimeoutFailure(error)) throw timeoutAmbiguousError(effectiveTimeoutMs, error)
+      throw error
+    }
+    if (result?.killed === true && result?.signal) throw timeoutAmbiguousError(effectiveTimeoutMs, result)
     return {
       stdout: String(result?.stdout || ''),
       stderr: String(result?.stderr || ''),
@@ -119,6 +169,87 @@ function safeModel(value) {
 }
 function newTaskId(prefix = 'task') { return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}` }
 
+function isNotifyThreadId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{5,100}$/.test(value)
+}
+function checkedNonNegativeInteger(value, key, fallback) {
+  if (value === undefined || value === null) return fallback
+  const number = Number(value)
+  if (!Number.isSafeInteger(number) || number < 0) throw new TypeError(`${key} must be a non-negative integer`)
+  return number
+}
+function checkedPositiveInteger(value, key, fallback) {
+  if (value === undefined || value === null) return fallback
+  const number = Number(value)
+  if (!Number.isSafeInteger(number) || number < 1) throw new TypeError(`${key} must be a positive integer`)
+  return number
+}
+
+function isHighSurrogate(code) { return code >= 0xD800 && code <= 0xDBFF }
+function isLowSurrogate(code) { return code >= 0xDC00 && code <= 0xDFFF }
+
+// Split on UTF-16 code-unit limits without cutting a surrogate pair in half.
+function splitUtf16(text, maxChars = NOTICE_PART_LIMIT) {
+  if (text.length <= maxChars) return [text]
+  const parts = []
+  let start = 0
+  while (start < text.length) {
+    let end = Math.min(text.length, start + maxChars)
+    if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) end -= 1
+    if (end <= start) end = Math.min(text.length, start + 2)
+    parts.push(text.slice(start, end))
+    start = end
+  }
+  return parts
+}
+
+// Slice a UTF-16 string by code units while keeping surrogate pairs intact.
+function sliceUtf16(text, charOffset, maxChars) {
+  let start = Math.min(Math.max(0, charOffset), text.length)
+  if (start > 0 && start < text.length && isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) start -= 1
+  let end = Math.min(text.length, start + maxChars)
+  if (end < text.length && end > start && isHighSurrogate(text.charCodeAt(end - 1)) && isLowSurrogate(text.charCodeAt(end))) end -= 1
+  if (end <= start && start < text.length) end = Math.min(text.length, start + 2)
+  return {
+    text: text.slice(start, end),
+    start,
+    next: end < text.length ? end : null,
+  }
+}
+
+function parseThreadMessagesOutput(stdout) {
+  const raw = String(stdout ?? '')
+  const scopeMatch = /(?:^|\r?\n)[ \t]*Scope:[ \t]*([^\r\n]+)/i.exec(raw)
+  const pageMatch = /\bPage[ \t]+offset[ \t]*=[ \t]*(\d+)[ \t]*,[ \t]*total[ \t]*=[ \t]*(\d+)/i.exec(raw)
+  const scope = scopeMatch ? scopeMatch[1].trim() : null
+  const pageOffset = pageMatch ? Number(pageMatch[1]) : null
+  const total = pageMatch ? Number(pageMatch[2]) : null
+  const lines = raw.split(/\r?\n/)
+  const bodyLines = []
+  let inHeader = true
+  for (const line of lines) {
+    if (inHeader) {
+      if (/^[ \t]*Scope:[ \t]*/i.test(line)) continue
+      if (/^[ \t]*Page[ \t]+offset[ \t]*=[ \t]*\d+[ \t]*,[ \t]*total[ \t]*=[ \t]*\d+/i.test(line)) continue
+      if (/Scope:/i.test(line) && /Page[ \t]+offset/i.test(line)) continue
+      if (!line.trim()) continue
+      inHeader = false
+    }
+    bodyLines.push(line)
+  }
+  let text = bodyLines.join('\n')
+  if (text.endsWith('\n')) text = text.slice(0, -1)
+  return { scope, pageOffset, total, text }
+}
+
+function noticePartKey(key, index) {
+  const suffix = `:part:${index}`
+  const candidate = `${key}${suffix}`
+  if (candidate.length <= 128) return candidate
+  const digest = crypto.createHash('sha256').update(candidate).digest('hex')
+  return `${key.slice(0, Math.max(0, 128 - suffix.length - digest.length - 1))}_${digest}`.slice(0, 128)
+}
+
 function parseNotifyReceipt(raw) {
   const output = String(raw ?? '').trim()
   let result
@@ -135,15 +266,17 @@ function parseNotifyReceipt(raw) {
 
 function notifyCliError(error) {
   const output = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}`.trim() || (error?.cmd ? '' : error?.message ?? '')
+  if (isTimeoutFailure(error) || /\b(?:timed?\s*out|timeout)\b/i.test(output)) return timeoutAmbiguousError(error?.timeoutMs, error)
   if ([error?.code, error?.status, error?.statusCode].some((code) => Number(code) === 409) || /\b(?:409|busy)\b/i.test(output)) {
     return new Error('Alma thread is busy (409). Wait for the current model run to finish, then retry the notice.')
   }
   return new Error('Alma CLI could not post the notice. Check that the target thread exists and Alma is reachable.')
 }
 
-export function createAlmaTools({ runner = createAlmaRunner(), watcher, context, store, resolveAuthorizedNotifyThread, maxReadChars = 16000 } = {}) {
+export function createAlmaTools({ runner = createAlmaRunner(), watcher, context, store, resolveAuthorizedNotifyThread, maxReadChars = 16000, timeoutMs } = {}) {
   const taskStore = context?.storage?.local
   const pendingNotices = new Map()
+  const defaultTimeoutMs = timeoutMs === undefined || timeoutMs === null ? undefined : normalizeRunnerTimeout(timeoutMs)
   async function saveTask(task) {
     if (watcher?.registerTask) await watcher.registerTask(task)
     else if (taskStore) {
@@ -151,22 +284,75 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       await taskStore.set('tasks', { ...current, [task.task_id]: task })
     }
   }
+  // Retain the same task id from before launch through the fast-completion check.
+  async function launch(params, args, origin) {
+    const options = timeoutOptions(params, defaultTimeoutMs)
+    const watch = params.watch_completion !== false
+    const reserve = watch && watcher?.reserveTask && watcher?.bindTask
+    const task_id = newTaskId(origin.kind)
+    const task = { ...origin, task_id, round: 1, created_at: new Date().toISOString() }
+    if (reserve) await watcher.reserveTask(task)
+    let result
+    try {
+      result = await cli(args, options)
+    } catch (error) {
+      if (reserve) {
+        const ambiguous = error.ambiguous || error.code === 'ALMA_CLI_TIMEOUT'
+        if (ambiguous && (origin.pane || origin.thread_id)) {
+          await watcher.bindTask(task_id, { dispatch_uncertain: true })
+        } else {
+          await watcher.releaseTask(task_id, ambiguous ? 'unknown_outcome' : 'dispatch_failed')
+        }
+        if (ambiguous) error.message += ' Check task ' + task_id + ' and live status before retrying.'
+      }
+      throw error
+    }
+    const target = origin.kind === 'herdr'
+      ? { pane: origin.pane || parsePaneId(result.stdout) }
+      : { thread_id: origin.thread_id || parseThreadId(result.stdout) }
+    if (!target.pane && !target.thread_id) {
+      if (reserve) await watcher.releaseTask(task_id, 'target_unknown')
+      throw new Error('Dispatch ' + task_id + ' returned no target id. Check live status before retrying.')
+    }
+    if (reserve) await watcher.bindTask(task_id, target)
+    else if (watch) await saveTask({ ...task, ...target, status: 'watching' })
+    return { task_id, ...target, raw: result.stdout.trim() }
+  }
   async function cli(args, options) {
-    const result = await runner(args, options)
-    if (result?.code && result.code !== 0) throw new Error((result.stderr || result.stdout || `alma exited ${result.code}`).trim().slice(0, 4000))
+    let result
+    try {
+      result = await runner(args, options)
+    } catch (error) {
+      if (error?.code === 'ALMA_CLI_TIMEOUT' || error?.ambiguous) throw error
+      if (isTimeoutFailure(error)) throw timeoutAmbiguousError(options?.timeoutMs, error)
+      throw error
+    }
+    if (result?.killed === true && result?.signal) throw timeoutAmbiguousError(options?.timeoutMs, result)
+    if (result?.code && result.code !== 0) {
+      const message = (result.stderr || result.stdout || `alma exited ${result.code}`).trim()
+      if (isTimeoutFailure({ message })) throw timeoutAmbiguousError(options?.timeoutMs, result)
+      throw new Error(message)
+    }
+    if (result?.signal) {
+      const message = (result.stderr || result.stdout || `alma terminated by ${result.signal}`).trim()
+      if (result.signal === 'SIGTERM' || result.signal === 'SIGKILL') throw timeoutAmbiguousError(options?.timeoutMs, result)
+      throw new Error(message)
+    }
     return result
   }
   return {
-    async alma_list_workspaces() {
+    async alma_list_workspaces(params = {}) {
+      const options = timeoutOptions(params, defaultTimeoutMs)
       const [workspaces, chats] = await Promise.all([
-        cli(['herdr', 'workspaces']),
-        cli(['herdr', 'chats']),
+        cli(['herdr', 'workspaces'], options),
+        cli(['herdr', 'chats'], options),
       ])
       return { workspaces: workspaces.stdout.trim(), chats: chats.stdout.trim() }
     },
-    async alma_list_models() {
-      const [providers, models] = await Promise.all([cli(['providers']), cli(['models'])])
-      return { providers: providers.stdout.slice(0, 12000), models: models.stdout.slice(0, 12000) }
+    async alma_list_models(params = {}) {
+      const options = timeoutOptions(params, defaultTimeoutMs)
+      const [providers, models] = await Promise.all([cli(['providers'], options), cli(['models'], options)])
+      return { providers: providers.stdout, models: models.stdout }
     },
     async alma_herdr_dispatch(params = {}) {
       const agent = checkedText(params.agent, 'agent', { required: true, max: 80 })
@@ -178,27 +364,42 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       const args = ['herdr', 'new']
       argsWithOptions(args, [['--workspace', workspace], ['--cwd', cwd], ['--agent', agent], ['--model', safeModel(params.model)], ['--effort', safeEffort(params.effort)], ['--title', title]])
       args.push(task)
-      const result = await cli(args)
-      const pane = parsePaneId(result.stdout)
-      if (!pane) throw new Error(`Could not parse Herdr pane ID from output: ${result.stdout.slice(0, 500)}`)
-      const taskId = newTaskId('herdr')
-      if (params.watch_completion !== false) await saveTask({ task_id: taskId, kind: 'herdr', pane, workspace, cwd, round: 1, status: 'watching', created_at: new Date().toISOString() })
-      return { task_id: taskId, pane, raw: result.stdout.trim() }
+      return launch(params, args, { kind: 'herdr', workspace, cwd })
     },
     async alma_herdr_send(params = {}) {
       const pane = checkedText(params.pane, 'pane', { required: true, max: 120 })
       const task = checkedText(params.task, 'task', { required: true })
-      const result = await cli(['herdr', 'send', '--pane', pane, task])
-      const taskId = newTaskId('herdr')
-      if (params.watch_completion !== false) await saveTask({ task_id: taskId, kind: 'herdr', pane, round: 1, status: 'watching', created_at: new Date().toISOString() })
-      return { task_id: taskId, pane, raw: result.stdout.trim() }
+      return launch(params, ['herdr', 'send', '--pane', pane, task], { kind: 'herdr', pane })
     },
     async alma_herdr_read(params = {}) {
       const pane = checkedText(params.pane, 'pane', { required: true, max: 120 })
       const lines = Number(params.lines ?? 120)
-      if (!Number.isInteger(lines) || lines < 1 || lines > 500) throw new TypeError('lines must be 1..500')
-      const result = await cli(['herdr', 'read', '--pane', pane, '--lines', String(lines)])
-      return { pane, text: result.stdout.slice(-maxReadChars), truncated: result.stdout.length > maxReadChars }
+      if (!Number.isSafeInteger(lines) || lines < 1) throw new TypeError('lines must be a positive integer')
+      const first = checkedPositiveInteger(params.start_line, 'start_line', 1)
+      const last = checkedPositiveInteger(params.end_line, 'end_line', lines)
+      if (last < first || last > lines) throw new TypeError('Invalid line range')
+      const query = checkedText(params.query, 'query', { max: 2000 })
+      const offset = checkedNonNegativeInteger(params.offset, 'offset', undefined)
+      const charOffset = checkedNonNegativeInteger(params.char_offset, 'char_offset', offset ?? 0)
+      const maxChars = checkedPositiveInteger(params.max_chars, 'max_chars', maxReadChars)
+      const result = await cli(['herdr', 'read', '--pane', pane, '--lines', String(lines)], timeoutOptions(params, defaultTimeoutMs))
+      const snapshot = crypto.createHash('sha256').update(result.stdout).digest('hex')
+      if (params.snapshot !== undefined && params.snapshot !== snapshot) throw new Error('Pane changed. Restart paging from the first page.')
+      const rows = result.stdout.match(/[^\n]*\n|[^\n]+$/g) || []
+      const selected = rows.slice(first - 1, last)
+      const full = query ? selected.flatMap((line, i) => line.includes(query) ? [String(first + i) + ' ' + line] : []).join('') : selected.join('')
+      const page = sliceUtf16(full, charOffset, maxChars)
+      return {
+        pane,
+        lines, snapshot, available_lines: rows.length, scope: 'recent_pane_output',
+        text: page.text,
+        offset: page.start,
+        char_offset: page.start,
+        next_offset: page.next,
+        next_char_offset: page.next,
+        total_chars: full.length,
+        truncated: page.next !== null,
+      }
     },
     async alma_thread_dispatch(params = {}) {
       const prompt = checkedText(params.prompt, 'prompt', { required: true })
@@ -216,44 +417,101 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
         argsWithOptions(args, [['--model', model], ['--effort', effort]])
         args.push(title, prompt)
       }
-      const result = await cli(args)
-      const resolvedThread = threadId || parseThreadId(result.stdout)
-      const id = newTaskId('thread')
-      if (params.watch_completion !== false) await saveTask({ task_id: id, kind: 'thread', thread_id: resolvedThread || null, round: 1, status: 'watching', created_at: new Date().toISOString() })
-      return { task_id: id, thread_id: resolvedThread || null, raw: result.stdout.trim() }
+      return launch(params, args, { kind: 'thread', thread_id: threadId })
     },
     async alma_thread_notify(params = {}) {
-      let text = checkedText(params.text, 'text', { required: true, max: 8000 })
+      const text = checkedText(params.text, 'text', { required: true, max: 1000000 })
       const noContext = params.no_context !== false
       const key = params.idempotency_key
       if (key !== undefined && (typeof key !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))) {
         throw new TypeError('Invalid idempotency_key: expected 1–128 letters, digits, dots, underscores, colons or hyphens.')
       }
-      if (!resolveAuthorizedNotifyThread) throw new Error('Notification thread authorization is not configured.')
-      const threadId = await resolveAuthorizedNotifyThread(params.thread_id)
+      const rawThreadId = params.thread_id
+      let threadId
+      if (rawThreadId !== undefined) {
+        if (!isNotifyThreadId(rawThreadId)) throw new TypeError('Invalid thread_id: expected 6–101 letters, digits, underscores or hyphens, starting with a letter or digit.')
+        // An explicit valid thread_id is not whitelisted here; a configured resolver may still validate/authorize it.
+        threadId = resolveAuthorizedNotifyThread ? await resolveAuthorizedNotifyThread(rawThreadId) : rawThreadId
+        if (!isNotifyThreadId(threadId)) throw new TypeError('Invalid thread_id: expected 6–101 letters, digits, underscores or hyphens, starting with a letter or digit.')
+      } else {
+        if (!resolveAuthorizedNotifyThread) throw new Error('Notification thread authorization is not configured.')
+        threadId = await resolveAuthorizedNotifyThread(undefined)
+        if (!isNotifyThreadId(threadId)) throw new TypeError('Invalid thread_id: expected 6–101 letters, digits, underscores or hyphens, starting with a letter or digit.')
+      }
+      if (key !== undefined && (!store || typeof store.findNotifyIdempotency !== 'function' || typeof store.recordNotifyIdempotency !== 'function')) {
+        throw new Error('Notification idempotency storage is not configured.')
+      }
+      const options = timeoutOptions(params, defaultTimeoutMs)
+      const parts = splitUtf16(text, NOTICE_PART_LIMIT)
       const notice = { ok: true, thread_id: threadId, no_context: noContext, visible: true }
       const deduplicatedNotice = (messageId) => ({ ...notice, message_id: messageId, deduplicated: true })
       // Alma trims the assembled text after parsing flags, so a literal flag stays text.
-      if (text === '--no-context' || text === '--text') text += ' '
-      const args = ['thread', 'notify', threadId, ...(noContext ? ['--no-context'] : []), text]
-      const post = async () => {
-        if (key !== undefined) {
-          const cached = await store.findNotifyIdempotency(key, threadId)
-          if (cached) return deduplicatedNotice(cached.message_id)
+      const argsFor = (part) => {
+        let body = part
+        if (body === '--no-context' || body === '--text') body += ' '
+        return ['thread', 'notify', threadId, ...(noContext ? ['--no-context'] : []), body]
+      }
+      const postPart = async (part, partKey) => {
+        if (partKey !== undefined) {
+          const cached = await store.findNotifyIdempotency(partKey, threadId)
+          if (cached) return { message_id: cached.message_id, deduplicated: true, cached: true }
         }
         let result
-        try { result = await runner(args) } catch (error) { throw notifyCliError(error) }
+        try { result = await runner(argsFor(part), options) } catch (error) { throw notifyCliError(error) }
+        if (result?.killed === true && result?.signal) throw notifyCliError(timeoutAmbiguousError(options.timeoutMs, result))
         if (result?.code || result?.signal) throw notifyCliError(result)
         const { messageId, deduplicated } = parseNotifyReceipt(result?.stdout)
-        if (key !== undefined) await store.recordNotifyIdempotency(key, threadId, messageId)
-        return { ...notice, message_id: messageId, deduplicated, delivery: 'alma_thread_sync' }
+        if (partKey !== undefined) await store.recordNotifyIdempotency(partKey, threadId, messageId)
+        return { message_id: messageId, deduplicated, cached: false }
       }
-      if (key === undefined) return post()
+      const postSingle = async () => {
+        const posted = await postPart(parts[0], key)
+        if (posted.cached) return deduplicatedNotice(posted.message_id)
+        return { ...notice, message_id: posted.message_id, deduplicated: posted.deduplicated, delivery: 'alma_thread_sync' }
+      }
+      const postMulti = async () => {
+        const postedParts = []
+        for (let index = 0; index < parts.length; index++) {
+          const partKey = key === undefined ? undefined : noticePartKey(key, index + 1)
+          try {
+            const posted = await postPart(parts[index], partKey)
+            postedParts.push({ part: index + 1, message_id: posted.message_id, deduplicated: posted.deduplicated })
+          } catch (error) {
+            const failure = new Error(`Notice part ${index + 1}/${parts.length} failed: ${error.message}`)
+            failure.code = error.code
+            failure.ambiguous = error.ambiguous
+            failure.timeout = error.timeout
+            failure.timeoutMs = error.timeoutMs
+            failure.cause = error
+            failure.posted_parts = postedParts
+            throw failure
+          }
+        }
+        return {
+          ...notice,
+          part_count: parts.length,
+          parts: postedParts,
+          message_ids: postedParts.map((part) => part.message_id),
+          deduplicated: postedParts.every((part) => part.deduplicated),
+          delivery: 'alma_thread_sync',
+        }
+      }
+      if (key === undefined) return parts.length === 1 ? postSingle() : postMulti()
       // Share a concurrent send to the same target without blocking unrelated state reads.
       const pendingKey = `${threadId}:${key}`
       const pending = pendingNotices.get(pendingKey)
-      if (pending) return deduplicatedNotice((await pending).message_id)
-      const operation = post()
+      if (pending) {
+        const result = await pending
+        if (Array.isArray(result?.parts)) {
+          return {
+            ...result,
+            parts: result.parts.map((part) => ({ ...part, deduplicated: true })),
+            deduplicated: true,
+          }
+        }
+        return deduplicatedNotice(result.message_id)
+      }
+      const operation = parts.length === 1 ? postSingle() : postMulti()
       pendingNotices.set(pendingKey, operation)
       try { return await operation } finally { pendingNotices.delete(pendingKey) }
     },
@@ -261,8 +519,49 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       const threadId = checkedText(params.thread_id, 'thread_id', { required: true, max: 100 })
       const limit = Number(params.limit ?? 10)
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new TypeError('limit must be 1..100')
-      const result = await cli(['thread', 'messages', threadId, String(limit), '--full'])
-      return { thread_id: threadId, text: result.stdout.slice(-maxReadChars), truncated: result.stdout.length > maxReadChars }
+      const requestedOffset = checkedNonNegativeInteger(params.offset, 'offset', undefined)
+      const charOffset = checkedNonNegativeInteger(params.char_offset, 'char_offset', 0)
+      const maxChars = checkedPositiveInteger(params.max_chars, 'max_chars', maxReadChars)
+      const options = timeoutOptions(params, defaultTimeoutMs)
+      const readPage = async (offset) => {
+        const result = await cli(['thread', 'messages', threadId, String(limit), '--full', '--offset', String(offset)], options)
+        return parseThreadMessagesOutput(result.stdout)
+      }
+      let page = await readPage(requestedOffset ?? 0)
+      if (requestedOffset === undefined && page.total !== null) {
+        const latestOffset = Math.max(0, page.total - limit)
+        const currentOffset = page.pageOffset ?? 0
+        if (latestOffset !== currentOffset) page = await readPage(latestOffset)
+      }
+      const actualOffset = page.pageOffset ?? (requestedOffset ?? 0)
+      const returnedCount = page.total === null ? null : Math.max(0, Math.min(limit, page.total - actualOffset))
+      const nextOffset = page.total !== null && returnedCount !== null && actualOffset + returnedCount < page.total
+        ? actualOffset + returnedCount
+        : null
+      const charPage = sliceUtf16(page.text, charOffset, maxChars)
+      return {
+        thread_id: threadId,
+        scope: page.scope,
+        offset: actualOffset,
+        page_offset: page.pageOffset,
+        total: page.total,
+        limit,
+        text: charPage.text,
+        char_offset: charPage.start,
+        next_offset: nextOffset,
+        next_char_offset: charPage.next,
+        truncated: charPage.next !== null,
+      }
+    },
+    async alma_thread_search(params = {}) {
+      const query = checkedText(params.query, 'query', { required: true, max: 100000 })
+      const threadId = checkedText(params.thread_id, 'thread_id', { required: true, max: 100 })
+      const result = await cli(['messages', 'search', query, '--thread', threadId, '--json'], timeoutOptions(params, defaultTimeoutMs))
+      let results
+      try { results = JSON.parse(result.stdout) } catch (error) {
+        throw new Error("Alma CLI returned invalid JSON for thread search")
+      }
+      return { thread_id: threadId, query, results }
     },
     async alma_task_status(params = {}) {
       const filterId = checkedText(params.task_id, 'task_id', { max: 120 })
