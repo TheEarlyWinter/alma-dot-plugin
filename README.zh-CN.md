@@ -141,7 +141,7 @@ curl -i https://dot.example.com/v1/models                               # 应返
 5. 打开你的 **ChatGPT Dot** 对话框（挂载 `AlmaDot`），发送下面这句话完成事件订阅：
 
 ```text
-请使用 AlmaDot 的 MCP Events 订阅 dot.event 事件（参数留空）。以后收到 kind=chat 的事件时，请先用 dot_read_inbox 查看请求，可用 dot_progress 汇报简短进度，最后务必用 dot_reply(request_id, text) 把回复发回 Alma；收到 kind=task_completed 事件时，请用对应的 read/status 工具核验任务结果并汇报。请现在完成订阅并告诉我结果。
+请使用 AlmaDot 的 MCP Events 订阅 dot.event 事件（参数留空）。以后收到 kind=chat 的事件时，如果事件载荷里已经包含 request_id 和 text，请直接调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox；仅在需要检查并发待回复队列或载荷不完整时再调 dot_read_inbox），较长任务可用 dot_progress(request_id, text) 汇报简短进度；收到 kind=task_completed 事件时，请用对应的 read/status 工具核验任务结果并汇报。请现在完成订阅并告诉我结果。
 ```
 
 ### 5. 可选：在 Alma 中创建专属个人机器人

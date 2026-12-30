@@ -142,7 +142,7 @@ curl -i https://dot.example.com/v1/models                               # Expect
 
 ```text
 Please use AlmaDot's MCP Events to subscribe to dot.event (with empty arguments).
-When you receive a kind=chat event, call dot_read_inbox to inspect the pending Alma request, optionally send brief updates with dot_progress, and always finish with dot_reply(request_id, text).
+When you receive a kind=chat event whose payload already includes request_id and text, reply directly with dot_reply(request_id, text) without calling dot_read_inbox first (only call dot_read_inbox when checking concurrent pending requests or incomplete payloads). Use dot_progress(request_id, text) for brief updates on longer tasks.
 When you receive a kind=task_completed event, inspect the result using the matching read/status tool and report back.
 Please subscribe now and confirm.
 ```
