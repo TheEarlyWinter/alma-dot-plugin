@@ -345,6 +345,22 @@ export class McpOAuthService {
       ['dot_reply', 'Return the final response to one waiting Alma chat request.', false, { type: 'object', properties: { request_id: { type: 'string' }, text: { type: 'string', maxLength: 100000 } }, required: ['request_id', 'text'], additionalProperties: false }],
       ['alma_list_workspaces', 'List Herdr workspaces and active chats.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_models', 'List Alma providers and models.', true, { type: 'object', properties: {}, additionalProperties: false }],
+      ['alma_list_threads', 'List local Alma threads or search across threads by query. Use alma_thread_search to search messages within one thread.', true,
+        schema({
+          query: { type: 'string', minLength: 1, description: 'Search text: 1–200 characters after trimming; cannot start with a hyphen.' },
+          limit: { type: 'integer', minimum: 1, maximum: 500, default: 50, description: 'List only; ignored when all is true.' },
+          all: { type: 'boolean', default: false, description: 'List only; return all threads instead of applying limit.' },
+          project: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
+          include_cron: { type: 'boolean', default: false, description: 'List only; include scheduled-task threads.' },
+          sort: { type: 'string', enum: ['relevance', 'time'], description: 'Search only.' },
+        })],
+      ['alma_usage_summary', 'Summarize local Alma usage only. Does not report ChatGPT Plus or Dot cloud quota.', true,
+        schema({
+          since: { type: 'string', pattern: '^(?:\\d{1,4}[hdwmyHDWMY]|\\d{4}-\\d{2}-\\d{2})$', description: 'Relative duration such as 7d, or YYYY-MM-DD.' },
+          until: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          by: { type: 'string', enum: ['day', 'model', 'provider'] },
+          include_activity: { type: 'boolean', default: false, description: 'Keep the activity heatmap in the ungrouped summary.' },
+        })],
       ['alma_herdr_dispatch', 'Start a Herdr coding task in a workspace or folder.', false, { type: 'object', properties: { workspace: { type: 'string' }, cwd: { type: 'string' }, agent: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, title: { type: 'string' }, task: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['agent', 'task'], additionalProperties: false }],
       ['alma_herdr_send', 'Send follow-up instructions to a Herdr pane.', false, { type: 'object', properties: { pane: { type: 'string' }, task: { type: 'string' }, watch_completion: { type: 'boolean' } }, required: ['pane', 'task'], additionalProperties: false }],
       ['alma_herdr_read', 'Read last N available pane lines, optionally select 1-based inclusive range or literal query. For export follow next_char_offset with same snapshot and options. Older history may be unavailable.', true, schema({ pane: str, lines: count, query: str, start_line: count, end_line: count, snapshot: str }, ['pane'])],
@@ -403,7 +419,7 @@ export class McpOAuthService {
     })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
-      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.2.4' }, instructions: this.instructions }))
+      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.2.5' }, instructions: this.instructions }))
     }
     if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))

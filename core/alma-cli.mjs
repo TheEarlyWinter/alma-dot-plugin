@@ -152,6 +152,21 @@ function checkedText(value, key, { required = false, max = 100000 } = {}) {
   if (text.length > max) throw new TypeError(`${key} is too long`)
   return text
 }
+function checkedBoolean(value, key) {
+  if (value !== undefined && typeof value !== 'boolean') throw new TypeError(`${key} must be a boolean`)
+  return value === true
+}
+function checkedPattern(value, key, pattern, expected) {
+  if (value !== undefined && (typeof value !== 'string' || !pattern.test(value))) throw new TypeError(`${key} must be ${expected}`)
+  return value
+}
+function checkedChoice(value, key, choices) {
+  if (value !== undefined && !choices.includes(value)) throw new TypeError(`${key} must be one of: ${choices.join(', ')}`)
+  return value
+}
+function parseCliJson(stdout, toolName) {
+  try { return JSON.parse(stdout) } catch { throw new Error(`Alma CLI returned invalid JSON for ${toolName}`) }
+}
 function argsWithOptions(args, values) {
   for (const [flag, value] of values) if (value !== undefined && value !== null && value !== '') args.push(flag, String(value))
   return args
@@ -353,6 +368,52 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       const options = timeoutOptions(params, defaultTimeoutMs)
       const [providers, models] = await Promise.all([cli(['providers'], options), cli(['models'], options)])
       return { providers: providers.stdout, models: models.stdout }
+    },
+    async alma_list_threads(params = {}) {
+      const { limit = 50 } = params
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new TypeError('limit must be an integer in 1..500')
+      const all = checkedBoolean(params.all, 'all')
+      const includeCron = checkedBoolean(params.include_cron, 'include_cron')
+      const project = checkedPattern(params.project, 'project', /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, 'a 1–128 character ID starting with a letter or digit and containing only letters, digits, underscores or hyphens')
+      const sort = checkedChoice(params.sort, 'sort', ['relevance', 'time'])
+      const query = params.query === undefined ? undefined : checkedText(params.query, 'query', { required: true, max: 200 })
+      if (query?.startsWith('-')) throw new TypeError('query must not start with "-"')
+      const mode = query ? 'search' : 'list'
+      const args = query
+        ? argsWithOptions(['thread', 'search', query], [['--project', project], ['--sort', sort]])
+        : argsWithOptions(['threads', all ? '--all' : String(limit)], [['--project', project]])
+      if (!query && includeCron) args.push('--cron')
+      args.push('--json')
+      const { stdout } = await cli(args, timeoutOptions(params, defaultTimeoutMs))
+      const threads = parseCliJson(stdout, 'alma_list_threads')
+      if (!Array.isArray(threads)) throw new Error('Alma CLI did not return a JSON array for alma_list_threads')
+      return { ok: true, mode, ...(query ? { query } : {}), count: threads.length, threads }
+    },
+    async alma_usage_summary(params = {}) {
+      const since = checkedPattern(params.since, 'since', /^(?:\d{1,4}[hdwmy]|\d{4}-\d{2}-\d{2})$/i, 'a duration (such as 7d) or YYYY-MM-DD')
+      const until = checkedPattern(params.until, 'until', /^\d{4}-\d{2}-\d{2}$/, 'a YYYY-MM-DD date')
+      const by = checkedChoice(params.by, 'by', ['day', 'model', 'provider'])
+      const includeActivity = checkedBoolean(params.include_activity, 'include_activity')
+      const args = argsWithOptions(['usage'], [['--since', since], ['--until', until], ['--by', by]])
+      args.push('--json')
+      const { stdout } = await cli(args, timeoutOptions(params, defaultTimeoutMs))
+      let usage = parseCliJson(stdout, 'alma_usage_summary')
+      const activityOmitted = by === undefined && !includeActivity && usage !== null
+        && typeof usage === 'object' && !Array.isArray(usage) && Object.hasOwn(usage, 'activityData') && Array.isArray(usage.activityData)
+      if (activityOmitted) {
+        const { activityData, ...summary } = usage
+        usage = summary
+      }
+      return {
+        ok: true,
+        scope: 'local_alma_only',
+        note: 'Covers local Alma usage only; ChatGPT Plus/Dot cloud quota is not exposed via official API.',
+        ...(since ? { since } : {}),
+        ...(until ? { until } : {}),
+        ...(by ? { by } : {}),
+        ...(activityOmitted ? { activity_omitted: true } : {}),
+        usage,
+      }
     },
     async alma_herdr_dispatch(params = {}) {
       const agent = checkedText(params.agent, 'agent', { required: true, max: 80 })

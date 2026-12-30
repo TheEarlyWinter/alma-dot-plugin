@@ -39,6 +39,169 @@ test('alma_list_models returns complete provider and model output without fixed 
   assert.equal(result.models, modelsText)
 })
 
+test('alma_list_threads lists complete JSON with default, bounded and all-thread options', async () => {
+  const threads = [{ id: 'thread_fixture', title: 'x'.repeat(20000) }]
+  const calls = []
+  const tools = createAlmaTools({
+    timeoutMs: 200,
+    runner: async (args, options) => {
+      calls.push([args, options])
+      return { stdout: `\n${JSON.stringify(threads)}\n`, code: 0 }
+    },
+  })
+  const expected = { ok: true, mode: 'list', count: 1, threads }
+  const project = 'P' + 'x'.repeat(127)
+  assert.deepEqual(await tools.alma_list_threads(), expected)
+  assert.deepEqual(await tools.alma_list_threads({ limit: 1, all: false, include_cron: false }), expected)
+  assert.deepEqual(await tools.alma_list_threads({ limit: 500, project, include_cron: true, timeout_ms: 75 }), expected)
+  assert.deepEqual(await tools.alma_list_threads({ all: true, limit: 10, project: 'demo_1-x', include_cron: true }), expected)
+  assert.deepEqual(calls, [
+    [['threads', '50', '--json'], { timeoutMs: 200 }],
+    [['threads', '1', '--json'], { timeoutMs: 200 }],
+    [['threads', '500', '--project', project, '--cron', '--json'], { timeoutMs: 75 }],
+    [['threads', '--all', '--project', 'demo_1-x', '--cron', '--json'], { timeoutMs: 200 }],
+  ])
+})
+
+test('alma_list_threads searches trimmed queries and forwards only search options', async () => {
+  const threads = [{ id: 'thread_fixture', title: 'Example thread' }]
+  const calls = []
+  const tools = createAlmaTools({
+    runner: async (args, options) => {
+      calls.push([args, options])
+      return { stdout: JSON.stringify(args[2] === 'sample search' ? threads : []), code: 0 }
+    },
+  })
+  assert.deepEqual(await tools.alma_list_threads({
+    query: '  sample search\n', project: 'demo_1-x', sort: 'time', timeout_ms: 85,
+    all: true, limit: 1, include_cron: true,
+  }), { ok: true, mode: 'search', query: 'sample search', count: 1, threads })
+  assert.deepEqual(await tools.alma_list_threads({ query: ' a ', sort: 'relevance' }), {
+    ok: true, mode: 'search', query: 'a', count: 0, threads: [],
+  })
+  const maxQuery = 'x'.repeat(200)
+  assert.equal((await tools.alma_list_threads({ query: ` ${maxQuery} ` })).query, maxQuery)
+  assert.deepEqual(calls, [
+    [['thread', 'search', 'sample search', '--project', 'demo_1-x', '--sort', 'time', '--json'], { timeoutMs: 85 }],
+    [['thread', 'search', 'a', '--sort', 'relevance', '--json'], {}],
+    [['thread', 'search', maxQuery, '--json'], {}],
+  ])
+})
+
+test('alma_list_threads rejects invalid parameters and flag-like queries before invoking CLI', async () => {
+  const tools = createAlmaTools({ runner: async () => assert.fail('CLI must not run for invalid parameters') })
+  for (const [name, values] of Object.entries({
+    limit: [0, 501, 1.5, '10', true, null],
+    all: ['true', 1, null],
+    project: ['', '-demo', 'demo id', 'demo/path', 'x'.repeat(129), 10, null],
+    include_cron: ['false', 0, null],
+    sort: ['', 'recent', 'TIME', null],
+    query: ['', ' \t ', 'x'.repeat(201), 10, null],
+    timeout_ms: [0, -1, 1.5, 'invalid'],
+  })) {
+    for (const value of values) {
+      await assert.rejects(tools.alma_list_threads({ [name]: value }), { name: 'TypeError', message: new RegExp(name) })
+    }
+  }
+  for (const query of ['--all', '-x', ' \t--project']) {
+    await assert.rejects(tools.alma_list_threads({ query }), { name: 'TypeError', message: /query must not start with/ })
+  }
+})
+
+test('alma_list_threads reports nonzero exit, malformed JSON and non-array JSON', async () => {
+  const call = (result, params) => createAlmaTools({ runner: async () => result }).alma_list_threads(params)
+  await assert.rejects(call({ stdout: '[]', stderr: 'thread command failed', code: 2 }), /thread command failed/)
+  await assert.rejects(call({ code: 3 }, { query: 'sample' }), /alma exited 3/)
+  for (const stdout of ['', 'not-json']) {
+    await assert.rejects(call({ stdout }, { query: 'sample' }), /^Error: Alma CLI returned invalid JSON for alma_list_threads$/)
+  }
+  for (const stdout of ['{}', 'null', '42', '"threads"']) {
+    await assert.rejects(call({ stdout }), /did not return a JSON array for alma_list_threads/)
+  }
+})
+
+test('alma_usage_summary omits activity by default and preserves it on request', async () => {
+  const usage = { requests: 2, activityData: [{ date: '2026-01-01', count: 2 }] }
+  const calls = []
+  const tools = createAlmaTools({
+    runner: async (args, options) => {
+      calls.push([args, options])
+      return { stdout: JSON.stringify(usage), code: 0 }
+    },
+  })
+  const base = {
+    ok: true,
+    scope: 'local_alma_only',
+    note: 'Covers local Alma usage only; ChatGPT Plus/Dot cloud quota is not exposed via official API.',
+  }
+  const omitted = { ...base, activity_omitted: true, usage: { requests: 2 } }
+  assert.deepEqual(await tools.alma_usage_summary(), omitted)
+  assert.deepEqual(await tools.alma_usage_summary({ include_activity: false }), omitted)
+  assert.deepEqual(await tools.alma_usage_summary({ include_activity: true, timeout_ms: 65 }), { ...base, usage })
+  assert.deepEqual(calls, [
+    [['usage', '--json'], {}],
+    [['usage', '--json'], {}],
+    [['usage', '--json'], { timeoutMs: 65 }],
+  ])
+})
+
+test('alma_usage_summary forwards date filters and grouping without dropping grouped data', async () => {
+  const grouped = { rows: [{ requests: 3 }], activityData: [] }
+  const calls = []
+  const tools = createAlmaTools({
+    runner: async (args, options) => {
+      calls.push([args, options])
+      return { stdout: JSON.stringify(grouped), code: 0 }
+    },
+  })
+  for (const params of [
+    { since: '7D', until: '2026-01-08', by: 'day' },
+    { since: '2026-01-01', by: 'model' },
+    { by: 'provider' },
+  ]) {
+    const result = await tools.alma_usage_summary(params)
+    assert.deepEqual({ since: result.since, until: result.until, by: result.by }, {
+      since: params.since, until: params.until, by: params.by,
+    })
+    assert.equal(result.scope, 'local_alma_only')
+    assert.equal(Object.hasOwn(result, 'activity_omitted'), false)
+    assert.deepEqual(result.usage, grouped)
+  }
+  assert.deepEqual(calls, [
+    [['usage', '--since', '7D', '--until', '2026-01-08', '--by', 'day', '--json'], {}],
+    [['usage', '--since', '2026-01-01', '--by', 'model', '--json'], {}],
+    [['usage', '--by', 'provider', '--json'], {}],
+  ])
+})
+
+test('alma_usage_summary omits only array activityData properties on ungrouped objects', async () => {
+  for (const usage of [{ requests: 1 }, { activityData: { count: 2 } }, [{ activityData: [] }], null, 2]) {
+    const tools = createAlmaTools({ runner: async () => ({ stdout: JSON.stringify(usage), code: 0 }) })
+    const result = await tools.alma_usage_summary()
+    assert.equal(Object.hasOwn(result, 'activity_omitted'), false)
+    assert.deepEqual(result.usage, usage)
+  }
+})
+
+test('alma_usage_summary rejects invalid parameters, malformed JSON and nonzero exit', async () => {
+  const tools = createAlmaTools({ runner: async () => assert.fail('CLI must not run for invalid parameters') })
+  for (const [name, values] of Object.entries({
+    since: ['', '7days', '-7d', '10000d', '2026-1-01', ' 7d', 7, null],
+    until: ['', '7d', '2026-01-1', '2026/01/08', '--json', null],
+    by: ['DAY', '', 'project', null],
+    include_activity: ['true', 1, null],
+    timeout_ms: [0, -1, 1.5, 'invalid'],
+  })) {
+    for (const value of values) {
+      await assert.rejects(tools.alma_usage_summary({ [name]: value }), { name: 'TypeError', message: new RegExp(name) })
+    }
+  }
+  const malformed = createAlmaTools({ runner: async () => ({ stdout: 'not-json', code: 0 }) })
+  await assert.rejects(malformed.alma_usage_summary(), /^Error: Alma CLI returned invalid JSON for alma_usage_summary$/)
+  const failed = createAlmaTools({ runner: async () => ({ stdout: '{}', stderr: 'usage command failed', code: 2 }) })
+  await assert.rejects(failed.alma_usage_summary(), /usage command failed/)
+})
+
 test('alma_thread_read defaults to the most recent page and reports message/char next offsets', async () => {
   const messages = ['msg0', 'msg1', 'msg2', 'msg3']
   const calls = []

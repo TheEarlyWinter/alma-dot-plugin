@@ -21,7 +21,7 @@ ChatGPT Dot is a persistent cloud agent with its own memory, cloud workspace, an
 | Capability | How it works |
 | --- | --- |
 | **Chat with Dot inside Alma** | Registers `plugin:alma-dot-plugin:chatgpt-dot:dot` as a native OpenAI-compatible model (and optional 1:1 personal bot). Sending a message pushes a signed `dot.event (kind=chat)` webhook to wake your cloud Dot; Dot streams progress via `dot_progress` and replies via `dot_reply`. |
-| **Orchestrate Alma / Herdr from Dot** | Exposes 20 MCP tools so Dot can list models/workspaces, launch Herdr coding sessions or Alma threads on external models, inspect outputs, request revisions, and post notices in authorized Alma threads — whether you talk to Dot in **Alma** or in **ChatGPT**. |
+| **Orchestrate Alma / Herdr from Dot** | Exposes 22 MCP tools so Dot can list models/workspaces/threads, inspect local Alma usage, launch Herdr coding sessions or Alma threads on external models, inspect outputs, request revisions, and post notices in Alma threads — whether you talk to Dot in **Alma** or in **ChatGPT**. |
 | **Event-driven completion wakeup** | Watches registered Alma threads (`chat.message.didReceive` / `chat.subagent.didComplete`) and Herdr panes (`working -> done`), deduplicates by `(task_id, round)`, and pushes `dot.event (kind=task_completed)` to wake Dot for automated review with zero idle polling. |
 | **100% official OpenAI protocol** | Implements OAuth 2.1 (PKCE `S256`, Dynamic Client Registration, RFC 9207 `iss`, rotating refresh tokens), MCP `2025-06-18` over HTTP, and OpenAI MCP Events with Standard Webhooks (`HMAC-SHA256`) challenge verification. |
 | **Zero external dependencies** | Built purely on Node.js built-in modules (`node:http`, `node:https`, `node:crypto`, `node:dns`, `node:child_process`, `node:fs`). |
@@ -102,7 +102,7 @@ Verify local loopback health:
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.2.4","toolCount":20}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.2.5","toolCount":22}
 ```
 
 ### 3. Expose ONLY the Public OAuth / MCP Paths (Port 443)
@@ -174,7 +174,7 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fiv
 
 ### Upgrading to 0.2.x
 
-- **Refresh tools in ChatGPT without disconnecting OAuth**: Open **ChatGPT → Settings → Plugins / Apps → AlmaDot → Manage** and click **Refresh** (do **not** disconnect/revoke OAuth), then verify all **20 business tools** (plus ChatGPT's 2 event-subscription tools) are visible and enabled.
+- **Refresh tools in ChatGPT without disconnecting OAuth**: Open **ChatGPT → Settings → Plugins / Apps → AlmaDot → Manage** and click **Refresh** (do **not** disconnect/revoke OAuth), then verify all **22 business tools** (plus ChatGPT's 2 event-subscription tools) are visible and enabled.
 - When `text_truncated` is true, Dot uses `dot_read_inbox` with `next_offset` to fetch the complete instruction before acting. Check attachments and context before acting; pass the user's chosen model and effort verbatim.
 - Subscriptions are scoped by filter. An explicit `ttlMs: null` requests indefinite delivery; omission defaults to seven days; finite durations are honored. Upgrading does not extend existing grants. Deduplicate by event and task ID, then check `status`. A webhook receipt alone does not establish that Dot reviewed the result.
 - **Bidirectional images & files**: Inbound images/files are staged in the adjacent `attachments` directory (30-minute TTL; defaults: 20 MiB per file, 10 files, 50 MiB total per request) and served to Dot via `dot_read_attachment` (MCP `ImageContent` for whole images, chunked base64 for files). Outbound files use `alma_send_file` with OpenAI's `_meta["openai/fileParams"]` protocol, streaming over HTTPS with native `http.IncomingMessage` and TUN Fake-IP hostname support directly into Alma threads (`alma send photo/file`).
@@ -190,6 +190,8 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fiv
 | `dot_reply` | No | Deliver the final response for a specific `request_id` back to Alma. |
 | `alma_list_workspaces` | Yes | List Herdr workspaces and active coding chats. |
 | `alma_list_models` | Yes | List configured Alma providers and available models. |
+| `alma_list_threads` | Yes | List visible Alma thread metadata or search across threads by query. |
+| `alma_usage_summary` | Yes | Summarize local Alma usage only (`--since`, `--until`, `--by`); does not report ChatGPT Plus/Dot cloud quota. |
 | `alma_herdr_dispatch` | No | Launch a new Herdr coding session (`agent`, `workspace`/`cwd`, `model`, `effort`, `task`) and optionally watch for completion. |
 | `alma_herdr_send` | No | Send follow-up instructions or revision requests to an existing Herdr pane. |
 | `alma_herdr_read` | Yes | Read retained output by range or keyword and export pages using snapshot. |
@@ -289,13 +291,13 @@ alma-dot-plugin/
 npm test
 ```
 
-All **83 offline tests** run with zero external dependencies across 6 suites (`all`, `chat`, `cli`, `events`, `files`, `jobs`), covering OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, durable watcher outbox retries, and full plugin activation/disposal.
+All **92 offline tests** run with zero external dependencies across 6 suites (`all`, `chat`, `cli`, `events`, `files`, `jobs`), covering OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, and full plugin activation/disposal.
 
 ---
 
 ## Troubleshooting
 
-- **Dot only sees an older tool count after upgrading**: Open **ChatGPT → Settings → Plugins / Apps → AlmaDot → Manage** and click **Refresh** (do not disconnect OAuth), then verify all 20 business tools appear and remain enabled.
+- **Dot only sees an older tool count after upgrading**: Open **ChatGPT → Settings → Plugins / Apps → AlmaDot → Manage** and click **Refresh** (do not disconnect OAuth), then verify all 22 business tools appear and remain enabled.
 - **Alma replies that Dot has not subscribed to `dot.event`**: Confirm `AlmaDot` is connected in ChatGPT and ask Dot to subscribe to `dot.event`. You can verify active subscriptions via Alma's status bar or `ChatGPT Dot: Show status` command.
 - **Webhook delivery failed immediately**: Check that your local tunnel is running, `https://<your-domain>/.well-known/oauth-protected-resource` returns `200`, and your machine can reach `https://connectors.api.openai.com`. If OpenAI returned `410 Gone`, re-subscribe in Dot.
 - **ChatGPT fails to create the custom MCP server**: Verify the URL uses **standard port 443** with a valid HTTPS certificate and that `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` both return `200`.

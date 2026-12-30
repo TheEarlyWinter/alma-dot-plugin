@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",

@@ -581,6 +581,56 @@ test('latency telemetry records all stages without secrets, instant SSE ack uses
   } finally { await server.close(); await cleanupDir(dir) }
 })
 
+test('v0.2.5 exposes all 22 MCP tools and serves both new read-only tools', async (t) => {
+  const threads = [{ id: 'thread_fixture', title: 'Example thread' }]
+  const calls = []
+  const server = await startNotifyTestServer(t, {
+    runner: async (args, options) => {
+      calls.push([args, options])
+      if (args[0] === 'threads') return { stdout: JSON.stringify(threads), code: 0 }
+      if (args[0] === 'usage') return { stdout: JSON.stringify({ requests: 2, activityData: [] }), code: 0 }
+      assert.fail('Unexpected CLI command in read-only tool test')
+    },
+  })
+  const { token } = await seedClient(server, { subscription: false })
+  const health = await fetch(`${server.baseUrl}/health`)
+  assert.equal(health.status, 200)
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.2.5', toolCount: 22 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.2.5' })
+
+  const { tools } = resultOf(await mcp(server, token, 'tools/list'))
+  assert.equal(tools.length, 22)
+  assert.deepEqual(tools.map(({ name }) => name).sort(), [
+    'alma_cancel_watch', 'alma_herdr_dispatch', 'alma_herdr_read', 'alma_herdr_send', 'alma_list_models',
+    'alma_list_threads', 'alma_list_workspaces', 'alma_read_message', 'alma_send_file', 'alma_task_status',
+    'alma_thread_dispatch', 'alma_thread_notify', 'alma_thread_read', 'alma_thread_search', 'alma_usage_summary',
+    'dot_cancel_request', 'dot_delivery_status', 'dot_progress', 'dot_read_attachment', 'dot_read_inbox',
+    'dot_reply', 'dot_retry_reply',
+  ])
+  for (const [name, properties] of Object.entries({
+    alma_list_threads: ['all', 'include_cron', 'limit', 'project', 'query', 'sort', 'timeout_ms'],
+    alma_usage_summary: ['by', 'include_activity', 'since', 'timeout_ms', 'until'],
+  })) {
+    const tool = tools.find((entry) => entry.name === name)
+    assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false, idempotentHint: true })
+    assert.equal(tool.inputSchema.additionalProperties, false)
+    assert.deepEqual(tool.inputSchema.required, [])
+    assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), properties)
+    assert.deepEqual(tool.inputSchema.properties.timeout_ms, { type: 'integer', minimum: 1 })
+  }
+  assert.deepEqual(await callTool(server, token, 'alma_list_threads', { timeout_ms: 100 }), {
+    ok: true, mode: 'list', count: 1, threads,
+  })
+  const usage = await callTool(server, token, 'alma_usage_summary', { since: '7d' })
+  assert.equal(usage.scope, 'local_alma_only')
+  assert.equal(usage.activity_omitted, true)
+  assert.deepEqual(usage.usage, { requests: 2 })
+  assert.deepEqual(calls, [
+    [['threads', '50', '--json'], { timeoutMs: 100 }],
+    [['usage', '--since', '7d', '--json'], {}],
+  ])
+})
+
 test('alma_thread_notify publishes the MCP contract and uses a shell-free argument vector', async (t) => {
   const calls = []
   const bound = 'test_notify_bound'
