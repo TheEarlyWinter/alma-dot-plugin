@@ -102,7 +102,7 @@ Verify local loopback health:
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot"}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.2.4","toolCount":20}
 ```
 
 ### 3. Expose ONLY the Public OAuth / MCP Paths (Port 443)
@@ -162,28 +162,31 @@ alma bot create "ChatGPT Dot" \
 
 ## Protocol Compatibility Notes (Hard-Won Lessons)
 
-Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered four non-obvious requirements that this plugin handles out of the box:
+Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered five non-obvious requirements that this plugin handles out of the box:
 
 1. **Standard HTTPS Port 443 Only**: OpenAI's connector infrastructure rejects non-443 ports (e.g., `:8443`) silently during custom MCP creation. Always serve on standard `:443` with a valid certificate.
 2. **OAuth 2.1 + Standard `initialize` (`2025-06-18`)**: Unauthenticated servers or servers responding to `server/discover` can fail `events/subscribe` with an opaque `"The task service returned an unexpected error."` message. This plugin enforces full OAuth 2.1 (DCR + PKCE `S256` + RFC 9207 `iss` + CSP `form-action 'self' https:`), explicitly returns `-32601` for `server/discover`, and negotiates `2025-06-18` via standard `initialize`.
-3. **Local TUN / Fake-IP Proxy Compatibility (`198.18.0.0/15`)**: On machines using TUN-mode network proxies (such as Clash/Mihomo), `dns.lookup('connectors.api.openai.com')` resolves to a benchmark-range Fake-IP (`198.18.x.x`), which standard SSRF filters reject. `core/webhook.mjs` allows DNS-resolved Fake-IPs **only for valid public hostnames** (routing via the original hostname and TLS SNI) while strictly rejecting bare IP literals (`https://198.18.x.x/...`) and all private/link-local/loopback DNS results.
-4. **Surviving Restarts Without Re-subscribing**: OAuth clients, SHA-256 token hashes, and verified webhook subscriptions are written atomically (`0600`) to `state.json`, so Alma restarts preserve your active Dot connection seamlessly.
+3. **Local TUN / Fake-IP Proxy Compatibility (`198.18.0.0/15`)**: On machines using TUN-mode network proxies (such as Clash/Mihomo), `dns.lookup` for OpenAI hosts (`connectors.api.openai.com`, `files.oaiusercontent.com`) resolves to a benchmark-range Fake-IP (`198.18.x.x`), which standard SSRF filters reject. Both `core/webhook.mjs` and `core/attachments.mjs` allow DNS-resolved Fake-IPs **only for valid external hostnames** (preserving TLS SNI / `Host` headers) while strictly rejecting bare IP literals (`https://198.18.x.x/...`), `.local`/`.internal` hostnames, and all private/link-local/loopback DNS results.
+4. **Strict Integer JSON-RPC Error Codes**: OpenAI's MCP client expects integer JSON-RPC `error.code` values per JSON-RPC 2.0. Returning a string error code (such as `ENOENT` or `private_address`) can cause the client to discard the response and stall until timeout. `core/mcp-oauth.mjs` enforces integer error codes (`-32603` fallback) and places string error codes under `error.data.code`.
+5. **Surviving Restarts Without Re-subscribing**: OAuth clients, SHA-256 token hashes, verified webhook subscriptions, durable task outboxes, and detached pending chats are written atomically (`0600`) to `state.json`, so Alma restarts preserve your active Dot connection seamlessly.
 
 ---
 
-### Upgrading to 0.2.0
+### Upgrading to 0.2.x
 
-- Rescan the plugin in ChatGPT and verify tool availability. When `text_truncated` is true, use `dot_read_inbox` and follow `next_offset` until the complete instruction is available. Check attachments and context before acting. Pass the user's chosen model and effort.
-- Subscriptions are scoped by filter. An explicit `ttlMs: null` requests indefinite delivery. Omission defaults to seven days. Finite durations are honored. Upgrading does not extend existing grants. Deduplicate by event and task ID, then check `status`. A webhook receipt alone does not establish that Dot reviewed the result.
-- Protect the local state directory. Pending messages, context or undelivered replies are stored in plaintext in `state.json` until completion or cancellation. Files in the adjacent `attachments` directory expire after 30 minutes. Defaults are 20 MiB per file, 10 files and 50 MiB total per request. Resend expired files. Outbound delivery requires a readable file parameter from the client.
-- A dropped stream leaves the request pending. Late answers enter the originating thread's context when its identity is known. CLI calls support `timeout_ms`. Check actual execution status before retrying a timed-out action. Herdr output is limited to retained terminal history.
+- **Refresh tools in ChatGPT without disconnecting OAuth**: Open **ChatGPT → Settings → Plugins / Apps → AlmaDot → Manage** and click **Refresh** (do **not** disconnect/revoke OAuth), then verify all **20 business tools** (plus ChatGPT's 2 event-subscription tools) are visible and enabled.
+- When `text_truncated` is true, Dot uses `dot_read_inbox` with `next_offset` to fetch the complete instruction before acting. Check attachments and context before acting; pass the user's chosen model and effort verbatim.
+- Subscriptions are scoped by filter. An explicit `ttlMs: null` requests indefinite delivery; omission defaults to seven days; finite durations are honored. Upgrading does not extend existing grants. Deduplicate by event and task ID, then check `status`. A webhook receipt alone does not establish that Dot reviewed the result.
+- **Bidirectional images & files**: Inbound images/files are staged in the adjacent `attachments` directory (30-minute TTL; defaults: 20 MiB per file, 10 files, 50 MiB total per request) and served to Dot via `dot_read_attachment` (MCP `ImageContent` for whole images, chunked base64 for files). Outbound files use `alma_send_file` with OpenAI's `_meta["openai/fileParams"]` protocol, streaming over HTTPS with native `http.IncomingMessage` and TUN Fake-IP hostname support directly into Alma threads (`alma send photo/file`).
+- Protect the local state directory: pending messages, context, or undelivered replies are stored in plaintext in `state.json` until completion or cancellation.
+- A dropped stream leaves the request pending and delivers late replies back to the originating thread's context when its identity is known. CLI calls support `timeout_ms`; verify actual execution status before retrying a timed-out action. Herdr output is limited to retained terminal history.
 
 ## MCP Tools Reference
 
 | Tool | Read-Only | Purpose |
 | --- | :---: | --- |
 | `dot_read_inbox` | Yes | Read pending Alma chat requests awaiting a Dot reply (`request_id`, text, recent non-system context). |
-| `dot_progress` | No | Stream a brief progress status (`> [进度] ...`) into the waiting Alma SSE chat bubble. |
+| `dot_progress` | No | Stream a brief collapsible status update (`reasoning_content`) into the waiting Alma SSE chat bubble. |
 | `dot_reply` | No | Deliver the final response for a specific `request_id` back to Alma. |
 | `alma_list_workspaces` | Yes | List Herdr workspaces and active coding chats. |
 | `alma_list_models` | Yes | List configured Alma providers and available models. |
@@ -250,21 +253,32 @@ An explicit `thread_id` can target any valid Alma thread. Pass the origin for ta
 
 ```text
 alma-dot-plugin/
-├── manifest.json           # Alma plugin metadata, permissions, provider & settings schema
-├── main.ts                 # Plugin entry point re-exporting activate()
-├── package.json            # Zero-dependency ESM package & test script
+├── manifest.json             # Alma plugin metadata, permissions, provider & settings schema
+├── main.ts                   # Plugin entry point re-exporting activate()
+├── package.json              # Zero-dependency ESM package & test script
 ├── core/
-│   ├── plugin.mjs          # Alma provider registration, status bar, control panel, lifecycle
-│   ├── server.mjs          # Loopback HTTP server routing /v1/*, /oauth/*, /.well-known/*, /mcp
-│   ├── mcp-oauth.mjs       # OAuth 2.1 (PKCE/DCR/RFC 9207) + MCP 2025-06-18 + MCP Events
-│   ├── openai-compat.mjs   # OpenAI-compatible SSE/JSON chat bridge & inbox/progress/reply queue
-│   ├── webhook.mjs         # Standard Webhooks HMAC-SHA256 signing, SSRF + Fake-IP validation, retries
-│   ├── alma-cli.mjs        # Safe execFile Alma/Herdr CLI resolver & orchestration MCP tools
-│   ├── watcher.mjs         # Alma hook + bounded Herdr completion watcher with deduplication
-│   ├── telemetry.mjs       # Sanitized JSONL stage-latency logger (zero secrets/prompts)
-│   └── state.mjs           # Serialized atomic 0600 JSON persistence
+│   ├── plugin.mjs            # Alma provider registration, status bar, expiry reminders, control panel
+│   ├── server.mjs            # Loopback HTTP server routing /v1/*, /oauth/*, /.well-known/*, /mcp
+│   ├── mcp-oauth.mjs         # OAuth 2.1 (PKCE/DCR/RFC 9207) + MCP 2025-06-18 + MCP Events
+│   ├── openai-compat.mjs     # OpenAI-compatible SSE/JSON chat bridge & detached reply recovery
+│   ├── chat-attachments.mjs  # Inbound chat image/file extraction & partial-failure tolerance
+│   ├── chat-history.mjs      # Lossless context slicing, truncation markers & inbox paging helpers
+│   ├── chat-pending.mjs      # Persistent pending-chat store & restart recovery queue
+│   ├── attachments.mjs       # Sandboxed attachment staging, MCP ImageContent read & HTTPS send
+│   ├── origin.mjs            # Chat request <-> originating Alma thread correlation
+│   ├── thread-page.mjs       # Thread message paging, exact ID lookup & post-restart status checks
+│   ├── webhook.mjs           # Standard Webhooks HMAC-SHA256 signing, SSRF + Fake-IP validation, retries
+│   ├── alma-cli.mjs          # Safe execFile Alma/Herdr CLI resolver & orchestration MCP tools
+│   ├── watcher.mjs           # Durable Alma/Herdr completion watcher, outbox retries & health backoff
+│   ├── telemetry.mjs         # Sanitized JSONL stage-latency logger (zero secrets/prompts)
+│   └── state.mjs             # Serialized atomic 0600 JSON persistence
 └── test/
-    └── all.test.mjs        # Offline tests (Node built-in test runner)
+    ├── all.test.mjs          # Integrated OAuth, MCP, telemetry, notify & mixed-media tests
+    ├── chat.test.mjs         # Long-text paging, disconnect/restart recovery & cancel tests
+    ├── cli.test.mjs          # CLI paging, chunked notify, search, timeouts & Herdr log tests
+    ├── events.test.mjs       # ttlMs lifecycle, filter scoping, secret rotation & 410 race tests
+    ├── files.test.mjs        # Staging, SSRF/Fake-IP download, IncomingMessage & TTL sweep tests
+    └── jobs.test.mjs         # Durable watcher outbox, fast-reply buffers, backoff & restart tests
 ```
 
 ---
@@ -275,13 +289,14 @@ alma-dot-plugin/
 npm test
 ```
 
-The tests run completely offline with zero external dependencies, covering authorized thread notifications and idempotency, OAuth 2.1 persistence across restarts, PKCE/DCR/RFC 9207/CSP, MCP Events challenge & filter verification, webhook HMAC signing/Fake-IP/SSRF/410 removal, concurrent SSE streaming isolation, immediate webhook failure feedback, safe CLI argument vectors, Alma hook & Herdr completion watching, and full plugin activation/disposal.
+All **83 offline tests** run with zero external dependencies across 6 suites (`all`, `chat`, `cli`, `events`, `files`, `jobs`), covering OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, durable watcher outbox retries, and full plugin activation/disposal.
 
 ---
 
 ## Troubleshooting
 
-- **Alma replies that Dot has not subscribed to `dot.event`**: Confirm `AlmaDot` is connected in ChatGPT and ask Dot to subscribe to `dot.event`. You can verify active subscriptions via Alma's `ChatGPT Dot: Show status` command.
+- **Dot only sees an older tool count after upgrading**: Open **ChatGPT → Settings → Plugins / Apps → AlmaDot → Manage** and click **Refresh** (do not disconnect OAuth), then verify all 20 business tools appear and remain enabled.
+- **Alma replies that Dot has not subscribed to `dot.event`**: Confirm `AlmaDot` is connected in ChatGPT and ask Dot to subscribe to `dot.event`. You can verify active subscriptions via Alma's status bar or `ChatGPT Dot: Show status` command.
 - **Webhook delivery failed immediately**: Check that your local tunnel is running, `https://<your-domain>/.well-known/oauth-protected-resource` returns `200`, and your machine can reach `https://connectors.api.openai.com`. If OpenAI returned `410 Gone`, re-subscribe in Dot.
 - **ChatGPT fails to create the custom MCP server**: Verify the URL uses **standard port 443** with a valid HTTPS certificate and that `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` both return `200`.
 

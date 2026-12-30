@@ -102,7 +102,7 @@ curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot"}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.2.4","toolCount":20}
 ```
 
 ### 3. 配置公网反代 / 隧道（严格路径白名单）
@@ -156,30 +156,33 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
-## 真机实测总结的 4 个底层避坑点（已内置解决）
+## 真机实测总结的 5 个底层避坑点（已内置解决）
 
-在真实环境联调 OpenAI ChatGPT Dot 与 MCP Events 时，以下 4 个坑最容易让人卡死，本插件均已原生兼容：
+在真实环境联调 OpenAI ChatGPT Dot 与 MCP Events 时，以下 5 个坑最容易让人卡死，本插件均已原生兼容：
 
 1. **必须使用标准 443 端口**：OpenAI 服务端会直接拒绝非 443 端口的自定义 MCP 地址（例如 `:8443` 不会发出任何探测请求）。请务必通过标准 443 HTTPS 暴露。
 2. **必须补齐 OAuth 2.1 + 标准 `initialize`（`2025-06-18`）**：无鉴权或响应 `server/discover` 的服务，往往会在 `events/subscribe` 阶段触发 OpenAI 返回无明确原因的 `"The task service returned an unexpected error."`。本插件完整实现 OAuth 2.1（DCR + PKCE `S256` + RFC 9207 `iss` + CSP `form-action 'self' https:`），对 `server/discover` 显式返回 `-32601`，严格走标准 `initialize` 握手。
-3. **兼容本机 TUN 代理 Fake-IP（`198.18.0.0/15`）**：开启 Mihomo/Clash TUN 模式的机器上，`dns.lookup('connectors.api.openai.com')` 会解析出 `198.18.x.x`，常规 SSRF 校验会误杀。`core/webhook.mjs` 仅对**合法公网域名解析出的 Fake-IP** 放行（并保持按原域名与 TLS SNI 建连），同时依然严格拦截裸 IP 字面量（`https://198.18.x.x/...`）和一切私网/回环地址。
-4. **重启后连接与订阅自动保留**：OAuth 客户端、Token 哈希（SHA-256）与 webhook 订阅均以原子写入（`0600`）持久化在 `state.json`，重启 Alma 无需重新授权或重新订阅。
+3. **兼容本机 TUN 代理 Fake-IP（`198.18.0.0/15`）**：开启 Mihomo/Clash TUN 模式的机器上，`dns.lookup` 解析 `connectors.api.openai.com`、`files.oaiusercontent.com` 等域名会得到 `198.18.x.x`，常规 SSRF 校验会误杀。`core/webhook.mjs` 与 `core/attachments.mjs` 均仅对**合法外部域名解析出的 Fake-IP** 放行（并保持按原域名与 TLS SNI / `Host` 建连），同时依然严格拦截裸 IP 字面量（含 `https://198.18.x.x/...`）、`.local`/`.internal` 和一切私网/回环 DNS 结果。
+4. **严格输出整数 JSON-RPC `error.code`**：OpenAI 的 MCP 客户端按 JSON-RPC 2.0 规范反序列化整型 `error.code`，若工具抛出的字符串错误码（如 `ENOENT`、`private_address`）直接进入 `error.code`，客户端会丢弃响应并死等超时。`core/mcp-oauth.mjs` 统一兜底为整数错误码（默认 `-32603`），并将原始字符串错误码放入 `error.data.code`。
+5. **重启后连接、订阅与队列自动保留**：OAuth 客户端、Token 哈希（SHA-256）、webhook 订阅、完工补发队列与断流待回复请求均以原子写入（`0600`）持久化在 `state.json`，重启 Alma 无需重新授权或重新订阅。
 
 ---
 
-### 升级到 0.2.0
+### 升级到 0.2.x
 
-- 更新后在 ChatGPT 中重新扫描插件，核对工具列表。事件带有 `text_truncated` 时，先用 `dot_read_inbox` 和 `next_offset` 取全指令。检查附件和上下文后再执行。执行模型及思考档位按用户指示传入。
+- **在 ChatGPT 中刷新工具列表（勿断开授权）**：打开 **ChatGPT → 设置 → 插件 / 应用 → AlmaDot → 管理**，点击 **刷新（Refresh）**（**不要**断开或取消 OAuth 授权），确认全部 **20 个业务工具**（外加 ChatGPT 侧 2 个订阅管理工具）均可见且处于启用状态。
+- 事件带有 `text_truncated` 时，Dot 会按 `request_id` 与 `next_offset` 调用 `dot_read_inbox` 取全指令后再执行；检查附件和上下文后再行动；执行模型及思考档位按用户指示透传。
 - 订阅按过滤参数区分。客户端明确请求 `ttlMs: null` 时可获无期限订阅，省略默认 7 天，指定时长按请求处理。更新不会改变已有到期日。回调成功仅表示接收，不能证明 Dot 已完成复审。按事件 ID 和任务 ID 去重，并核对 `status`。
-- `state.json` 会以明文保存待处理的正文、上下文或待补发回复，直至完成或取消。请保护本地目录。附件暂存于同目录的 `attachments`，有效 30 分钟，默认单件 20 MiB、每次 10 件且合计不超过 50 MiB。附件过期后需重新提供。返回文件依赖客户端提供可读取的文件参数。
-- 关闭回复流会保留待处理请求。正式补发进入原线程上下文。来源不明时不猜测目标。CLI 可指定 `timeout_ms`，超时后应先核实执行状态再决定是否重试。Herdr 读取受终端留存范围限制。
+- **双向原图与文件传输**：入站图片/文件暂存于状态目录旁的 `attachments`（有效 30 分钟，默认单件 20 MiB、单次最多 10 件且合计不超过 50 MiB），通过 `dot_read_attachment` 向 Dot 返回 MCP `ImageContent` 原图或分块文件；出站文件通过 `alma_send_file`（支持 OpenAI `_meta["openai/fileParams"]`）经受控 HTTPS 流式下载并调用 `alma send photo/file` 无损写入指定 Alma 线程。
+- `state.json` 会以明文保存待处理的正文、上下文或待补发回复，直至完成或取消，请妥善保护本地目录。
+- 关闭回复流会保留待处理请求，迟到回复在来源明确时自动补发至原线程并进入上下文；来源不明时不猜测目标。CLI 可指定 `timeout_ms`，超时后应先核实执行状态再决定是否重试。Herdr 读取受终端留存范围限制。
 
 ## MCP 工具清单
 
 | 工具名 | 只读 | 说明 |
 | --- | :---: | --- |
 | `dot_read_inbox` | 是 | 读取等待 Dot 回复的 Alma 用户请求（含 `request_id`、正文与精简上下文，已过滤超长 system prompt）。 |
-| `dot_progress` | 否 | 向等待中的 Alma SSE 对话流推送简短进度提示（`> [进度] ...`）。 |
+| `dot_progress` | 否 | 向等待中的 Alma SSE 对话流推送可折叠的实时进度提示（`reasoning_content`）。 |
 | `dot_reply` | 否 | 按精确 `request_id` 将最终回复写回对应的 Alma 对话。 |
 | `alma_list_workspaces` | 是 | 列出本机 Herdr 工作区与当前编码会话状态。 |
 | `alma_list_models` | 是 | 列出 Alma 已配置的模型提供方与可用模型。 |
@@ -241,19 +244,54 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
+## 仓库结构
+
+```text
+alma-dot-plugin/
+├── manifest.json             # Alma 插件元数据、权限、Provider 与配置项定义
+├── main.ts                   # 插件入口，导出 activate()
+├── package.json              # 零依赖 ESM 包与测试脚本
+├── core/
+│   ├── plugin.mjs            # Provider 注册、状态栏订阅监控、到期提醒与控制面板
+│   ├── server.mjs            # 本地回环 HTTP 服务（/v1/*、/oauth/*、/.well-known/*、/mcp）
+│   ├── mcp-oauth.mjs         # OAuth 2.1（PKCE/DCR/RFC 9207）+ MCP 2025-06-18 + MCP Events
+│   ├── openai-compat.mjs     # OpenAI 兼容 SSE/JSON 桥接与断流迟到回复续接
+│   ├── chat-attachments.mjs  # 入站图文附件提取与局部坏图降级
+│   ├── chat-history.mjs      # 无损上下文切片、截断标记与收件箱分页
+│   ├── chat-pending.mjs      # 待回复请求持久化与重启恢复队列
+│   ├── attachments.mjs       # 沙箱附件暂存、MCP ImageContent 读取与受控 HTTPS 文件回传
+│   ├── origin.mjs            # 聊天请求与来源 Alma 线程关联
+│   ├── thread-page.mjs       # 线程分页、按消息 ID 回读与重启后状态复核
+│   ├── webhook.mjs           # Standard Webhooks HMAC-SHA256 签名、SSRF/Fake-IP 校验与重试
+│   ├── alma-cli.mjs          # 零 Shell 拼接的 Alma/Herdr CLI 解析与调度工具集
+│   ├── watcher.mjs           # 持久化完工监听器、补发 outbox 队列与异常指数退避告警
+│   ├── telemetry.mjs         # 无敏感信息 JSONL 阶段耗时埋点
+│   └── state.mjs             # 串行原子写入（0600）状态持久化
+└── test/
+    ├── all.test.mjs          # OAuth、MCP、遥测、通知、混合图文与整数错误码综合测试
+    ├── chat.test.mjs         # 长指令分页、断流/重启补发与取消语义测试
+    ├── cli.test.mjs          # CLI 分页、长通知分段、搜索、超时与 Herdr 日志导出测试
+    ├── events.test.mjs       # ttlMs 生命周期、过滤隔离、密钥轮换宽限期与 410 竞态测试
+    ├── files.test.mjs        # 附件暂存、SSRF/Fake-IP 下载、IncomingMessage 适配与过期清理测试
+    └── jobs.test.mjs         # 持久化 outbox、快任务预登记缓冲、故障退避与重启恢复测试
+```
+
+---
+
 ## 运行自动化测试
 
 ```bash
 npm test
 ```
 
-内置全离线测试，覆盖线程通知的授权与幂等、 OAuth 持久化与重启续连、PKCE/DCR/RFC 9207/CSP、MCP Events challenge 与事件过滤、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、并发 SSE 隔离与失败秒返、无敏阶段耗时埋点与即时 `reasoning_content` 提示、安全 CLI 参数向量、Alma 钩子与 Herdr 完工监听，以及插件完整激活/释放生命周期。
+内置 **83 项全离线自动化测试**（分 6 个套件：`all`、`chat`、`cli`、`events`、`files`、`jobs`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知自动分段与幂等、持久化完工 outbox 重试，以及插件完整激活/释放生命周期。
 
 ---
 
 ## 常见问题排查
 
-- **Alma 回复提示 Dot 尚未订阅 `dot.event`**：确认 ChatGPT 中已连接 `AlmaDot`，并让 Dot 订阅 `dot.event`；可在 Alma 中执行命令 `ChatGPT Dot: Show status` 查看当前活跃订阅数。
+- **升级后 Dot 仍只看得到旧版工具数量**：打开 **ChatGPT → 设置 → 插件 / 应用 → AlmaDot → 管理**，点 **刷新（Refresh）**（不要断开 OAuth 授权），确认 20 个业务工具全部显示且已启用。
+- **Alma 回复提示 Dot 尚未订阅 `dot.event`**：确认 ChatGPT 中已连接 `AlmaDot`，并让 Dot 订阅 `dot.event`；可在 Alma 状态栏或命令 `ChatGPT Dot: Show status` 中查看当前活跃订阅覆盖与到期时间。
 - **秒返「推送唤醒事件失败」**：检查公网隧道是否在线、`https://<你的域名>/.well-known/oauth-protected-resource` 是否返回 `200`，以及本机能否访问 `https://connectors.api.openai.com`；若订阅已被 OpenAI 返回 `410 Gone`，在 Dot 里重新订阅一次即可。
 - **ChatGPT 创建自定义 MCP 时报错**：确认入口为**标准 443 端口**的有效 HTTPS 证书，且 `/.well-known/oauth-protected-resource` 与 `/.well-known/oauth-authorization-server` 均返回 `200`。
 
