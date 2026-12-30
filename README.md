@@ -199,6 +199,7 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 | `port` | `49725` | Loopback-only (`127.0.0.1`) HTTP listener port. |
 | `replyTimeoutSec` | `240` | Maximum seconds Alma waits for Dot to call `dot_reply` on one turn. |
 | `pollIntervalMs` | `5000` | Herdr status poll interval (active **only** while watched Herdr tasks exist). |
+| `instantAck` | `true` | Emit an immediate collapsible `reasoning_content` status update in streaming replies once the webhook reaches OpenAI. |
 | `enabled` | `true` | Enable or disable the local provider and completion watcher. |
 
 ### Environment Variables (Optional Overrides)
@@ -217,7 +218,7 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fou
 - **Loopback-only binding**: `createDotServer` refuses non-loopback bind hosts (`127.0.0.1`, `::1`, `localhost`).
 - **Defense-in-depth on `/v1/*`**: Local OpenAI-compatible endpoints require a per-process random Bearer key **and** reject any request carrying reverse-proxy forwarding headers (`cf-connecting-ip`, `x-forwarded-for`, `x-real-ip`) with `403`, even if a proxy is misconfigured.
 - **No shell injection**: Every `alma` CLI invocation uses `child_process.execFile` with explicit argument vectors and `shell: false`. On Windows, `.cmd` wrappers are parsed into direct `[executable, script]` invocations rather than falling back to `cmd.exe`.
-- **Token & secret hygiene**: OAuth access/refresh tokens are stored exclusively as SHA-256 hashes; `state.json` is written atomically with mode `0600`; task completion summaries redact Bearer tokens, webhook secrets, Slack tokens, and `key=value` credentials.
+- **Token & secret hygiene**: OAuth access/refresh tokens are stored exclusively as SHA-256 hashes; `state.json` is written atomically with mode `0600`; task completion summaries redact Bearer tokens, webhook secrets, Slack tokens, and `key=value` credentials; `~/.config/alma-dot-plugin/latency.jsonl` records only allowlisted stage timings and IDs (never prompts, replies, or credentials).
 - **Anti-loop protection**: `CompletionWatcher` ignores events originating from the `chatgpt-dot` provider itself and deduplicates completion webhooks by `(task_id, round)`.
 - **Permissions**: The manifest declares `shell:execute` solely for invoking the `alma` CLI during Dot-initiated task orchestration.
 
@@ -238,9 +239,10 @@ alma-dot-plugin/
 │   ├── webhook.mjs         # Standard Webhooks HMAC-SHA256 signing, SSRF + Fake-IP validation, retries
 │   ├── alma-cli.mjs        # Safe execFile Alma/Herdr CLI resolver & 8 orchestration MCP tools
 │   ├── watcher.mjs         # Alma hook + bounded Herdr completion watcher with deduplication
+│   ├── telemetry.mjs       # Sanitized JSONL stage-latency logger (zero secrets/prompts)
 │   └── state.mjs           # Serialized atomic 0600 JSON persistence
 └── test/
-    └── all.test.mjs        # 10 offline end-to-end integration tests (Node built-in test runner)
+    └── all.test.mjs        # 11 offline end-to-end integration tests (Node built-in test runner)
 ```
 
 ---

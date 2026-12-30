@@ -524,6 +524,51 @@ test('Alma plugin activation registers the ChatGPT Dot provider and dispose clos
   }
 })
 
+test('latency telemetry records all stages without secrets, instant SSE ack uses reasoning_content, and direct dot_reply is instructed', async () => {
+  const dir = await tempDir()
+  const statePath = path.join(dir, 'state.json')
+  const events = []
+  const server = await startServer({ statePath, webhookTransport: fakeWebhookTransport(events), replyTimeoutSec: 5 })
+  try {
+    const auth = await seedClient(server)
+    const init = resultOf(await mcp(server, auth.token, 'initialize', { protocolVersion: '2025-06-18' }))
+    assert.match(init.instructions, /without calling dot_read_inbox first/i)
+    const secretMessage = 'TOP_SECRET_USER_BODY_DO_NOT_LOG_98765'
+    const responsePromise = fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${server.localApiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'dot', stream: true, messages: [{ role: 'user', content: secretMessage }] }),
+    })
+    const dispatched = await waitFor(() => events.find((e) => e.event.data?.kind === 'chat'))
+    assert.match(dispatched.event.data.hint, /without calling dot_read_inbox first/i)
+    const reqId = dispatched.event.data.request_id
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await callTool(server, auth.token, 'dot_progress', { request_id: reqId, text: 'analyzing' })
+    await callTool(server, auth.token, 'dot_reply', { request_id: reqId, text: 'clean final answer' })
+    const res = await responsePromise
+    const sse = await readSse(res)
+    assert.match(sse, /"reasoning_content":"已送达 ChatGPT Dot/)
+    assert.match(sse, /"reasoning_content":"\[进度\] analyzing/)
+    assert.match(sse, /"content":"clean final answer"/)
+    await server.telemetry.flush()
+    const rawLog = await fs.readFile(server.latencyLogPath, 'utf8')
+    assert.ok(!rawLog.includes(secretMessage), 'user prompt must never appear in latency.jsonl')
+    assert.ok(!rawLog.includes(SECRET), 'webhook secret must never appear in latency.jsonl')
+    assert.ok(!rawLog.includes(auth.token), 'access token must never appear in latency.jsonl')
+    assert.ok(!rawLog.includes(server.oauthCredentials.password), 'oauth password must never appear in latency.jsonl')
+    const records = rawLog.trim().split(/\r?\n/).map((line) => JSON.parse(line))
+    const stages = new Set(records.map((r) => r.stage))
+    for (const expected of ['chat_request_in', 'webhook_post_start', 'webhook_post_done', 'mcp_call_after_event', 'dot_progress', 'chat_finished']) {
+      assert.ok(stages.has(expected), `missing telemetry stage: ${expected}`)
+    }
+    const finished = records.find((r) => r.stage === 'chat_finished')
+    assert.equal(finished.status, 'replied')
+    assert.equal(typeof finished.webhook_rtt_ms, 'number')
+    assert.equal(typeof finished.first_mcp_ms, 'number')
+    assert.equal(typeof finished.total_ms, 'number')
+  } finally { await server.close(); await cleanupDir(dir) }
+})
+
 test('all tests clean their temporary directories', async () => {
   assert.equal(tempDirs.size, 0, `leaked temporary directories: ${[...tempDirs].join(', ')}`)
 })

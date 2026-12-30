@@ -196,6 +196,7 @@ alma bot create "ChatGPT Dot" \
 | `port` | `49725` | 仅监听 `127.0.0.1` 的本地端口。 |
 | `replyTimeoutSec` | `240` | Alma 单轮等待 Dot 调用 `dot_reply` 的最大超时秒数。 |
 | `pollIntervalMs` | `5000` | Herdr 状态轮询间隔（**仅当存在监听中的 Herdr 任务时启用**）。 |
+| `instantAck` | `true` | 流式回复中在 webhook 送达 OpenAI 后立即输出可折叠状态提示（`reasoning_content`），减少空等感。 |
 | `enabled` | `true` | 是否启用本地 Provider 与完工监听器。 |
 
 ### 环境变量（可选）
@@ -214,7 +215,7 @@ alma bot create "ChatGPT Dot" \
 - **仅绑定本地回环**：强制只允许 `127.0.0.1` / `::1` / `localhost`。
 - **`/v1/*` 双重隔离**：本地聊天适配接口不仅要求每进程随机 Bearer Key，还会直接以 `403` 拒绝携带 `cf-connecting-ip`、`x-forwarded-for`、`x-real-ip` 等反代头的请求，纵深防误暴露。
 - **零 Shell 拼接注入**：全部 `alma` CLI 调用统一走 `child_process.execFile(..., { shell: false })`；Windows 下自动解析 `alma.cmd` 内的 `[bun.exe, cli/alma]` 直接启动，不经过 `cmd.exe`。
-- **凭据最小暴露**：Access/Refresh Token 仅落盘 SHA-256 哈希；`state.json` 原子写入且权限 `0600`；任务完工摘要自动脱敏 Bearer / `whsec_` / Slack Token / 常见密码字段。
+- **凭据最小暴露**：Access/Refresh Token 仅落盘 SHA-256 哈希；`state.json` 原子写入且权限 `0600`；任务完工摘要自动脱敏 Bearer / `whsec_` / Slack Token / 常见密码字段；`~/.config/alma-dot-plugin/latency.jsonl` 仅记录白名单化的阶段耗时与 ID（绝不记录正文、回复或凭据）。
 - **防自激环路**：监听器自动跳过来自 `chatgpt-dot` 提供方自身的回复事件，并按 `(task_id, round)` 去重。
 
 ---
@@ -225,7 +226,7 @@ alma bot create "ChatGPT Dot" \
 npm test
 ```
 
-内置 10 组全离线集成测试，覆盖 OAuth 持久化与重启续连、PKCE/DCR/RFC 9207/CSP、MCP Events challenge 与事件过滤、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、并发 SSE 隔离与失败秒返、安全 CLI 参数向量、Alma 钩子与 Herdr 完工监听，以及插件完整激活/释放生命周期。
+内置 11 组全离线集成测试，覆盖 OAuth 持久化与重启续连、PKCE/DCR/RFC 9207/CSP、MCP Events challenge 与事件过滤、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、并发 SSE 隔离与失败秒返、无敏阶段耗时埋点与即时 `reasoning_content` 提示、安全 CLI 参数向量、Alma 钩子与 Herdr 完工监听，以及插件完整激活/释放生命周期。
 
 ---
 

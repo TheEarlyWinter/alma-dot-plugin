@@ -56,6 +56,11 @@
           "maximum": 60000,
           "description": "Herdr status poll interval while watched tasks exist."
         },
+        "instantAck": {
+          "type": "boolean",
+          "default": true,
+          "description": "Emit an immediate collapsible status update in streaming replies once the webhook reaches OpenAI."
+        },
         "enabled": {
           "type": "boolean",
           "default": true,

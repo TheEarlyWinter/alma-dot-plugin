@@ -17,6 +17,7 @@ export async function activate(context) {
     port: Number(await context.settings.get('port', 49725)),
     replyTimeoutSec: Number(await context.settings.get('replyTimeoutSec', 240)),
     pollIntervalMs: Number(await context.settings.get('pollIntervalMs', 5000)),
+    instantAck: await context.settings.get('instantAck', true),
   }
   const server = await createDotServer({ ...config, context, watch: true })
   await server.listen()
@@ -53,9 +54,11 @@ export async function activate(context) {
       server.watcher?.listTasks() || Promise.resolve([]),
       Promise.resolve(server.compat.readInbox()),
     ])
-    const message = `Provider listening on 127.0.0.1:${server.port}; active Dot subscriptions: ${subscriptions.length}; watched tasks: ${tasks.filter((task) => task.status === 'watching').length}; pending Alma chats: ${inbox.length}.`
+    const lastLatency = server.telemetry?.lastSummary()
+    const latencyHint = lastLatency ? ` Last turn: webhook=${lastLatency.webhook_rtt_ms ?? '?'}ms, firstMcp=${lastLatency.first_mcp_ms ?? '?'}ms, total=${lastLatency.total_ms ?? '?'}ms.` : ''
+    const message = `Provider listening on 127.0.0.1:${server.port}; active Dot subscriptions: ${subscriptions.length}; watched tasks: ${tasks.filter((task) => task.status === 'watching').length}; pending Alma chats: ${inbox.length}.${latencyHint}`
     context.ui.showNotification(message, { type: 'info', duration: 10000 })
-    return { port: server.port, activeSubscriptions: subscriptions.length, watchedTasks: tasks.length, pendingRequests: inbox.length }
+    return { port: server.port, activeSubscriptions: subscriptions.length, watchedTasks: tasks.length, pendingRequests: inbox.length, lastLatency }
   })
   const commandPanel = context.commands.register('openPanel', async () => panel.show())
 

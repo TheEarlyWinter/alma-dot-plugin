@@ -7,6 +7,7 @@ import { McpOAuthService } from './mcp-oauth.mjs'
 import { OpenAICompatServer } from './openai-compat.mjs'
 import { CompletionWatcher } from './watcher.mjs'
 import { createAlmaRunner, createAlmaTools } from './alma-cli.mjs'
+import { LatencyLogger } from './telemetry.mjs'
 
 function loopbackHost(host) { return ['127.0.0.1', '::1', 'localhost'].includes(String(host).replace(/^\[|\]$/g, '').toLowerCase()) }
 function json(res, status, body) {
@@ -31,6 +32,9 @@ export async function createDotServer({
   statePath = process.env.ALMA_DOT_STATE_PATH || defaultStatePath(),
   replyTimeoutSec = 240,
   pollIntervalMs = 5000,
+  instantAck = true,
+  latencyLogPath,
+  telemetryEnabled = true,
   localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
   runner = createAlmaRunner(),
   webhookTransport,
@@ -46,16 +50,20 @@ export async function createDotServer({
   const store = await new StateStore(statePath).init()
   const hadCredentials = Boolean(await store.read((state) => state.oauthCredentials))
   const oauthCredentials = await store.ensureOAuthCredentials()
+  const resolvedLatencyPath = latencyLogPath ?? path.join(path.dirname(store.path), 'latency.jsonl')
+  const telemetry = new LatencyLogger({ filePath: resolvedLatencyPath, enabled: telemetryEnabled })
   let watcher
   let compat
-  const mcp = new McpOAuthService({ store, baseUrl: publicBaseUrl, webhookTransport, callbackValidator })
+  const mcp = new McpOAuthService({ store, baseUrl: publicBaseUrl, webhookTransport, callbackValidator, telemetry })
   compat = new OpenAICompatServer({
     apiKey: localApiKey,
     port: Number(port),
     replyTimeoutSec: Number(replyTimeoutSec),
     hasActiveSubscriptions: (kind) => mcp.hasActiveSubscriptions(kind),
-    publishEvent: (event) => mcp.publishEvent(event),
+    publishEvent: (event, opts) => mcp.publishEvent(event, opts),
     publicBaseUrl,
+    instantAck,
+    telemetry,
   })
   if (watch) {
     watcher = new CompletionWatcher({
@@ -102,10 +110,12 @@ export async function createDotServer({
     get port() { return actualPort },
     baseUrl: publicBaseUrl,
     statePath: store.path,
+    latencyLogPath: telemetry.filePath,
     localApiKey,
     oauthCredentials,
     credentialsCreated: !hadCredentials,
     store,
+    telemetry,
     mcp,
     compat,
     watcher,
@@ -128,6 +138,7 @@ export async function createDotServer({
     async close() {
       if (watcher) await watcher.dispose()
       compat.close()
+      await telemetry.flush()
       if (server.listening) {
         const closed = new Promise((resolve) => server.close(resolve))
         server.closeIdleConnections?.()

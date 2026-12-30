@@ -16,6 +16,9 @@ function completion(id, model, text) {
 function sseChunk(id, model, content, finishReason = null) {
   return `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, delta: content === null ? {} : { role: 'assistant', content }, finish_reason: finishReason }] })}\n\n`
 }
+function sseReasoningChunk(id, model, reasoningContent) {
+  return `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: reasoningContent }, finish_reason: null }] })}\n\n`
+}
 function friendlyNoSubscription(baseUrl) {
   return `ChatGPT Dot 还没有订阅 AlmaDot 的 dot.event 事件，暂时无法收到这条消息。请先在 ChatGPT 中让 Dot 订阅 ${baseUrl}/mcp 的 dot.event，然后再试一次。`
 }
@@ -30,13 +33,15 @@ export class OpenAICompatServer {
   #pending = new Map()
   #closed = false
 
-  constructor({ apiKey, port, replyTimeoutSec = 240, hasActiveSubscriptions = async () => false, publishEvent = async () => [], publicBaseUrl = 'https://dot.example.com' }) {
+  constructor({ apiKey, port, replyTimeoutSec = 240, hasActiveSubscriptions = async () => false, publishEvent = async () => [], publicBaseUrl = 'https://dot.example.com', instantAck = true, telemetry = null }) {
     this.apiKey = apiKey
     this.port = port
     this.replyTimeoutSec = replyTimeoutSec
     this.hasActiveSubscriptions = hasActiveSubscriptions
     this.publishEvent = publishEvent
     this.publicBaseUrl = String(publicBaseUrl).replace(/\/+$/, '')
+    this.instantAck = instantAck !== false
+    this.telemetry = telemetry
   }
 
   #authorized(req) {
@@ -90,6 +95,8 @@ export class OpenAICompatServer {
 
     const requestId = `req_${crypto.randomBytes(16).toString('hex')}`
     const id = `chatcmpl_${crypto.randomBytes(12).toString('hex')}`
+    const t0Mono = this.telemetry?.nowMono()
+    this.telemetry?.markChatRequestIn({ requestId, stream: body.stream === true, t0Mono })
     const recent = body.messages.slice(-8).filter((message) => {
       if (!message || typeof message !== 'object' || message.role === 'system') return false
       return messageText(message.content).length <= 6000
@@ -129,12 +136,18 @@ export class OpenAICompatServer {
       text: text.slice(0, 12000),
       recent: recent.map((message) => `${message.role}: ${message.text}`).join('\n').slice(-16000),
       created_at: entry.created_at,
-      hint: `This is a request from an Alma user. Use dot_read_inbox to inspect pending requests; reply with dot_reply(request_id=${requestId}, text=...). Use dot_progress(request_id=${requestId}, text=...) for short progress updates.`,
+      hint: `This is a request from an Alma user. The full message and request_id (${requestId}) are already in this event payload—reply directly with dot_reply(request_id="${requestId}", text=...) without calling dot_read_inbox first unless checking concurrent requests. Use dot_progress(request_id="${requestId}", text=...) only for longer tasks.`,
     }
     const dispatchWebhook = () => {
-      void Promise.resolve(this.publishEvent(event)).then((results) => {
+      const dispatchStartedAt = Date.now()
+      void Promise.resolve(this.publishEvent(event, { t0Mono })).then((results) => {
         if (Array.isArray(results) && (results.length === 0 || results.every((r) => !r?.ok))) {
           this.#finish(requestId, { error: 'webhook_delivery_failed' })
+          return
+        }
+        if (this.instantAck && entry.status === 'pending' && entry.streamResponse && !entry.streamResponse.destroyed && !entry.streamResponse.writableEnded) {
+          const rttMs = Math.max(1, Date.now() - dispatchStartedAt)
+          entry.streamResponse.write(sseReasoningChunk(id, model, `已送达 ChatGPT Dot（${rttMs}ms），等待云端唤醒回复…\n`))
         }
       }).catch(() => {
         this.#finish(requestId, { error: 'webhook_delivery_failed' })
@@ -176,6 +189,12 @@ export class OpenAICompatServer {
     clearTimeout(entry.timer)
     if (entry.keepalive) clearInterval(entry.keepalive)
     this.#pending.delete(requestId)
+    this.telemetry?.markFinished({
+      requestId,
+      status: entry.status,
+      error: result.error,
+      progressCount: entry.progressCount,
+    })
     entry.resolveReply(result)
     return true
   }
@@ -196,8 +215,9 @@ export class OpenAICompatServer {
     const progress = String(text || '').trim().slice(0, 1000)
     if (!progress) return { ok: false, reason: 'empty_progress' }
     entry.progressCount++
+    this.telemetry?.markProgress({ requestId, sequence: entry.progressCount })
     const stream = entry.streamResponse
-    if (stream && !stream.destroyed && !stream.writableEnded) stream.write(sseChunk(entry.completionId, entry.model, `> [进度] ${progress}\n\n`))
+    if (stream && !stream.destroyed && !stream.writableEnded) stream.write(sseReasoningChunk(entry.completionId, entry.model, `[进度] ${progress}\n`))
     return { ok: true, request_id: requestId, sequence: entry.progressCount }
   }
 

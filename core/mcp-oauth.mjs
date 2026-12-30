@@ -65,19 +65,20 @@ function scopeValid(value) {
 
 export function providerInstructions() {
   return [
-    '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若 Alma 聊天调用本 Provider，请先使用 dot_read_inbox 确认 request_id，再用 dot_progress 报告简短进度，最终必须用 dot_reply(request_id, text) 回复当前 Alma 请求。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
-    'English: This is the user’s ChatGPT Dot channel inside Alma. For an Alma chat request, call dot_read_inbox, use dot_progress for brief updates, and finish with dot_reply using the exact request_id. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect it with the read/status tools, and use completion events to report back. Never mix request IDs or task IDs.',
+    '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若收到 kind=chat 的 dot.event 且事件载荷已包含 request_id 与 text，可直接处理并调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox）；仅在需要确认多条并发待回复请求或载荷不完整时再调用 dot_read_inbox。耗时较长时可用 dot_progress(request_id, text) 报告简短进度。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
+    'English: This is the user’s ChatGPT Dot channel inside Alma. When a kind=chat dot.event already includes request_id and text in its payload, respond directly with dot_reply(request_id, text) without calling dot_read_inbox first; call dot_read_inbox only when checking for multiple concurrent pending requests or incomplete payloads. Use dot_progress(request_id, text) for brief updates on longer tasks. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect results with the read/status tools, and rely on completion events to report back. Never mix request IDs or task IDs.',
   ].join('\n\n')
 }
 
 export class McpOAuthService {
-  constructor({ store, baseUrl, tools = {}, webhookTransport, callbackValidator = validateCallbackUrl, now = () => Date.now() }) {
+  constructor({ store, baseUrl, tools = {}, webhookTransport, callbackValidator = validateCallbackUrl, telemetry = null, now = () => Date.now() }) {
     this.store = store
     this.baseUrl = stripTrailingSlash(baseUrl)
     this.resource = `${this.baseUrl}/mcp`
     this.tools = tools
     this.webhookTransport = webhookTransport
     this.callbackValidator = callbackValidator
+    this.telemetry = telemetry
     this.now = now
     this.codes = new Map()
     this.forms = new Map()
@@ -268,6 +269,11 @@ export class McpOAuthService {
     if (!Object.hasOwn(message, 'id')) return res.writeHead(202).end()
     const id = message.id
     const params = message.params && typeof message.params === 'object' && !Array.isArray(message.params) ? message.params : {}
+    this.telemetry?.markMcpCall({
+      method: message.method,
+      toolName: message.method === 'tools/call' && typeof params.name === 'string' ? params.name : undefined,
+      requestId: message.method === 'tools/call' && typeof params.arguments?.request_id === 'string' ? params.arguments.request_id : undefined,
+    })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
       return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.1.0' }, instructions: this.instructions }))
@@ -382,12 +388,22 @@ export class McpOAuthService {
     return this.store.read((state) => Object.values(state.subscriptions).filter((sub) => sub.name === EVENT && sub.expiresAt > nowMs && (!kind || !sub.filters?.kind || sub.filters.kind === kind)))
   }
 
-  async publishEvent(payload) {
+  async publishEvent(payload, { t0Mono } = {}) {
     const kind = payload?.kind
     if (!['chat', 'task_completed'].includes(kind)) throw new TypeError('dot.event kind must be chat or task_completed')
     const nowIso = new Date(this.now()).toISOString()
-    const event = { eventId: `evt_${random(18)}`, name: EVENT, timestamp: nowIso, data: { ...payload, kind, created_at: payload.created_at || nowIso }, cursor: null }
+    const eventId = `evt_${random(18)}`
+    const event = { eventId, name: EVENT, timestamp: nowIso, data: { ...payload, kind, created_at: payload.created_at || nowIso }, cursor: null }
     const subscriptions = await this.activeSubscriptions(kind)
+    const postStartMono = this.telemetry?.nowMono()
+    this.telemetry?.markWebhookStart({
+      eventId,
+      kind,
+      requestId: payload.request_id,
+      taskId: payload.task_id,
+      t0Mono,
+      postStartMono,
+    })
     const results = await Promise.all(subscriptions.map(async (sub) => {
       const result = await deliverWithRetry({
         callbackUrl: sub.callbackUrl,
@@ -399,6 +415,14 @@ export class McpOAuthService {
       })
       return { id: sub.id, ...result }
     }))
+    this.telemetry?.markWebhookDone({
+      eventId,
+      kind,
+      requestId: payload.request_id,
+      taskId: payload.task_id,
+      postStartMono,
+      results,
+    })
     return results
   }
 
