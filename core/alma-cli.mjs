@@ -99,7 +99,7 @@ export function createAlmaRunner({ execFileImpl = execFile, resolveCommand = res
     const effectiveTimeoutMs = callTimeout === undefined || callTimeout === null ? defaultTimeoutMs : normalizeRunnerTimeout(callTimeout)
     let result
     try {
-      result = await execFileImpl(command.file, argv, {
+      const execOptions = {
         cwd: options.cwd,
         env: runEnv,
         timeout: effectiveTimeoutMs,
@@ -107,7 +107,17 @@ export function createAlmaRunner({ execFileImpl = execFile, resolveCommand = res
         windowsHide: true,
         shell: false,
         encoding: 'utf8',
-      })
+      }
+      // Optional stdin: when the caller supplies `options.stdin`, forward it as
+      // execFile's native `input` option, which writes the value to the child's
+      // stdin (UTF-8 for strings) and ends it — equivalent to
+      // `child.stdin.end(options.stdin, 'utf8')`. Kept as the standard
+      // `options.input` field so existing mock runners that accept
+      // `(file, args, options)` stay fully backward compatible: they observe
+      // `options.input === options.stdin` and can assert on it. Callers that
+      // omit `stdin` take the exact same path as before.
+      if (options.stdin !== undefined) execOptions.input = options.stdin
+      result = await execFileImpl(command.file, argv, execOptions)
     } catch (error) {
       if (isTimeoutFailure(error)) throw timeoutAmbiguousError(effectiveTimeoutMs, error)
       throw error
@@ -202,6 +212,29 @@ function checkedPositiveInteger(value, key, fallback) {
 
 function isHighSurrogate(code) { return code >= 0xD800 && code <= 0xDBFF }
 function isLowSurrogate(code) { return code >= 0xDC00 && code <= 0xDFFF }
+
+// Prompts longer than this (UTF-16 code units) are delivered via stdin instead
+// of a positional argv token: shorter prompts keep the historic argv shape so
+// existing exact-args unit-test assertions stay green, while long prompts avoid
+// OS command-line length limits. The official CLI exposes no `--file -` flag
+// for `thread send`/`thread spawn` (verified against `alma thread send --help`
+// / `alma thread spawn --help` on 0.4.3244), so stdin is the argv-safe fallback.
+const THREAD_DISPATCH_STDIN_THRESHOLD = 4000
+// Known Alma/herdr flags that must never be swallowed as a prompt verbatim: if a
+// prompt/task trims to exactly one of these names, `rest.indexOf` on the host
+// side would re-interpret it as a flag. Prepending a single space keeps the
+// visible text unchanged after host-side trim semantics where applicable and
+// prevents the flag parse. The official CLI does not recognize a bare `--`
+// separator, so blind `--` injection is forbidden for herdr dispatch/send.
+const KNOWN_PROMPT_FLAGS = new Set([
+  '--workspace', '--cwd', '--pane', '--agent', '--title', '--model', '--effort',
+  '--group', '--group-id', '--account', '--computer', '--new-workspace',
+])
+function guardPromptFlag(text) {
+  if (typeof text !== 'string') return text
+  if (KNOWN_PROMPT_FLAGS.has(text.trim())) return ` ${text}`
+  return text
+}
 
 // Split on UTF-16 code-unit limits without cutting a surrogate pair in half.
 function splitUtf16(text, maxChars = NOTICE_PART_LIMIT) {
@@ -302,6 +335,7 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
   // Retain the same task id from before launch through the fast-completion check.
   async function launch(params, args, origin) {
     const options = timeoutOptions(params, defaultTimeoutMs)
+    if (params.stdin !== undefined) options.stdin = params.stdin
     const watch = params.watch_completion !== false
     const reserve = watch && watcher?.reserveTask && watcher?.bindTask
     const task_id = newTaskId(origin.kind)
@@ -424,13 +458,15 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       const title = checkedText(params.title, 'title', { max: 200 }) || task.slice(0, 96).replace(/\s+/g, ' ')
       const args = ['herdr', 'new']
       argsWithOptions(args, [['--workspace', workspace], ['--cwd', cwd], ['--agent', agent], ['--model', safeModel(params.model)], ['--effort', safeEffort(params.effort)], ['--title', title]])
-      args.push(task)
+      // Never blindly add `--` (the official CLI does not recognize it); a task
+      // that is exactly a known flag name gets a leading space instead.
+      args.push(guardPromptFlag(task))
       return launch(params, args, { kind: 'herdr', workspace, cwd })
     },
     async alma_herdr_send(params = {}) {
       const pane = checkedText(params.pane, 'pane', { required: true, max: 120 })
       const task = checkedText(params.task, 'task', { required: true })
-      return launch(params, ['herdr', 'send', '--pane', pane, task], { kind: 'herdr', pane })
+      return launch(params, ['herdr', 'send', '--pane', pane, guardPromptFlag(task)], { kind: 'herdr', pane })
     },
     async alma_herdr_read(params = {}) {
       const pane = checkedText(params.pane, 'pane', { required: true, max: 120 })
@@ -468,17 +504,30 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       const model = safeModel(params.model)
       const effort = safeEffort(params.effort)
       const threadId = checkedText(params.thread_id, 'thread_id', { max: 100 })
+      // Stdin strategy (zero-regression): short prompts keep the historic
+      // positional argv tail so existing exact-args mock assertions stay green.
+      // Long prompts (> THREAD_DISPATCH_STDIN_THRESHOLD) or prompts that trim to
+      // a known flag name would both risk host-side `rest.indexOf` flag
+      // re-interpretation / OS argv limits, so the prompt travels via stdin
+      // (runner `options.stdin`, see createAlmaRunner) and the argv tail is
+      // left empty. The official CLI has no `--file -` switch for
+      // `thread send`/`thread spawn` (verified via `--help`), so no such flag
+      // token is emitted.
+      const guarded = guardPromptFlag(prompt)
+      const useStdin = guarded.length > THREAD_DISPATCH_STDIN_THRESHOLD || guarded !== prompt
       let args
       if (threadId) {
         args = ['thread', 'send', threadId]
         argsWithOptions(args, [['--model', model], ['--effort', effort]])
-        args.push(prompt)
+        if (!useStdin) args.push(prompt)
       } else {
         args = ['thread', 'spawn']
         argsWithOptions(args, [['--model', model], ['--effort', effort]])
-        args.push(title, prompt)
+        args.push(title)
+        if (!useStdin) args.push(prompt)
       }
-      return launch(params, args, { kind: 'thread', thread_id: threadId })
+      const dispatchParams = useStdin ? { ...params, stdin: guarded } : params
+      return launch(dispatchParams, args, { kind: 'thread', thread_id: threadId })
     },
     async alma_thread_notify(params = {}) {
       const text = checkedText(params.text, 'text', { required: true, max: 1000000 })

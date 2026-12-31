@@ -268,6 +268,7 @@ export async function createDotServer({
     ui: context?.ui || null,
     getDisplayName,
     almaApiBase: almaApiBase || '',
+    store,
   })
   const gated = (name, fn) => async (args) => approval.guard(name, args, () => fn(args))
   const wrappedAlmaTools = {
@@ -276,13 +277,20 @@ export async function createDotServer({
     alma_herdr_send: gated('alma_herdr_send', almaTools.alma_herdr_send),
     alma_thread_dispatch: gated('alma_thread_dispatch', almaTools.alma_thread_dispatch),
     alma_thread_notify: async (args) => {
-      if (almaApiBase && !args?.idempotency_key && typeof args?.text === 'string' && args.text.trim().length > 0 && args.text.trim().length <= 8000) {
+      // Direct HTTP first whenever an API base exists and the trimmed body
+      // fits (≤8000) — including calls carrying an idempotency_key, whose
+      // dedupe is now owned by ProactiveMessenger via the shared
+      // `notifyIdempotency` store. This avoids the CLI path blocking for up
+      // to ~120s retrying on a busy (409) thread. Bodies >8000, a missing
+      // base, or a non-2xx direct response fall back to the CLI tool below.
+      if (almaApiBase && typeof args?.text === 'string' && args.text.trim().length > 0 && args.text.trim().length <= 8000) {
         const targetThread = await resolveAuthorizedNotifyThread(args.thread_id)
         return proactive.sendMessage({
           text: args.text,
           thread_id: targetThread,
           in_context: args.no_context === false,
           alert: true,
+          idempotency_key: args.idempotency_key,
           preferDirectHttp: true,
           timeout_ms: args.timeout_ms,
         })
