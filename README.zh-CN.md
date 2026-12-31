@@ -306,7 +306,7 @@ alma-dot-plugin/
 npm test
 ```
 
-内置 **118 项全离线自动化测试**（8 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`followup-relay`、`jobs`、`v040`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知自动分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试、插件完整激活/释放生命周期，以及实验性的 follow-up relay。
+内置 **121 项全离线自动化测试**（8 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`followup-relay`、`jobs`、`v040`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知自动分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试、插件完整激活/释放生命周期，以及实验性的 follow-up relay。
 
 ### 实验性 Held `dot_reply` 后续接力
 
@@ -314,6 +314,10 @@ Held `dot_reply` 后续接力属于实验功能，**默认关闭**（`followUpHo
 
 
 ---
+
+### 2A / 2B-2 MCP 探测归档（默认关闭）
+
+以下仅留存实机证据，所有开关保持关闭。`handleServerDiscover: true` 的自定义 `2025-06-18` discover 被 OpenAI 客户端拒收并中止后续调用（No-Go，必须保持 `-32601`）。`slimChatEvent: true` 将载荷从 `2,173 B / 1,060 B` 压至 `435 B`（-59% 至 -80%）；正常完成轮次首响为 `10.29s`，对照为 `11.87s / 9.43s`，没有显著独立提速。2B-2（刷新 `tools/list` 契约、在 `dot_reply` 内联 `next.text`、20s 认领窗）中，B1 结束后 2.80s 精准截获 B2 并内联返回正文，但 20.01s 内云端仍为 0 回调，触发 `unclaimed_fallback`（No-Go）。测试数更新为 121，其中含 followup-relay / 2A / 2B-2 实验单测 17 项。
 
 ## 常见问题排查
 

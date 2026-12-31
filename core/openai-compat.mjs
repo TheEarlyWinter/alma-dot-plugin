@@ -194,6 +194,8 @@ export class OpenAICompatServer {
     detachedTtlMs = 0,
     continuity = null,
     onActivity = null,
+    slimChatEvent = false,
+    followUpThreadId = '',
   }) {
     this.apiKey = apiKey
     this.port = port
@@ -223,6 +225,13 @@ export class OpenAICompatServer {
     this.detachedTtlMs = Number.isFinite(Number(detachedTtlMs)) && Number(detachedTtlMs) > 0 ? Number(detachedTtlMs) : 0
     this.continuity = continuity || null
     this.onActivity = typeof onActivity === 'function' ? onActivity : null
+    this.slimChatEvent = slimChatEvent === true
+    this.followUpThreadId = typeof followUpThreadId === 'string' ? followUpThreadId.trim() : ''
+  }
+
+  setSlimChatEvent(enabled, followUpThreadId = this.followUpThreadId) {
+    this.slimChatEvent = enabled === true
+    this.followUpThreadId = typeof followUpThreadId === 'string' ? followUpThreadId.trim() : ''
   }
 
   #emitActivity(kind, payload) {
@@ -534,6 +543,7 @@ export class OpenAICompatServer {
       ? await this.continuity.buildContextForTurn({ threadId, historyLength: normalized.history.length }).catch(() => null)
       : null
 
+    const slimEvent = this.slimChatEvent && (!this.followUpThreadId || threadId === this.followUpThreadId)
     const event = buildChatEvent({
       requestId,
       threadId,
@@ -547,6 +557,7 @@ export class OpenAICompatServer {
       imageCount,
       omittedSystemMessages: normalized.omittedSystemMessages,
       createdAt,
+      slimChatEvent: slimEvent,
     })
 
     const dispatchWebhook = () => {
@@ -881,6 +892,7 @@ export class OpenAICompatServer {
       requestId: id, threadId: entry.thread_id, text: entry.text, history: entry.history,
       attachments: entry.attachments, createdAt: entry.created_at, hasImages: entry.has_images,
       imageCount: entry.image_count, omittedSystemMessages: entry.omitted_system_messages,
+      slimChatEvent: this.slimChatEvent && (!this.followUpThreadId || entry.thread_id === this.followUpThreadId),
     })
     const retry = () => {
       if (this.#closed || this.#pending.get(id) !== entry) return

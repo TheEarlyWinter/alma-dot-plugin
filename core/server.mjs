@@ -56,6 +56,8 @@ export async function createDotServer({
   followUpClaimSec = 10,
   followUpMaxChain = 4,
   replyWatchdogMs = 15000,
+  slimChatEvent = false,
+  handleServerDiscover = false,
   latencyLogPath,
   telemetryEnabled = true,
   localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
@@ -106,6 +108,7 @@ export async function createDotServer({
     onStatusChange: onActivityStatusChange,
     onLabelChange: (reqId, label) => { compat?.emitLiveStatus(reqId, label, { reasoning: false }) },
   })
+  const origins = bindOrigins(context)
   const mcp = new McpOAuthService({
     store,
     baseUrl: publicBaseUrl,
@@ -119,7 +122,7 @@ export async function createDotServer({
       }
     },
   })
-  const origins = bindOrigins(context)
+  mcp.handleServerDiscover = handleServerDiscover === true
   const latencyTelemetry = telemetry
   let followUpConfig = normalizeFollowUpConfig({
     followUpHoldSec,
@@ -138,6 +141,7 @@ export async function createDotServer({
       replyWatchdogMs: patch.replyWatchdogMs ?? followUpConfig.watchdogMs,
     })
     followUpRelay.setConfig(followUpConfig)
+    compat?.setSlimChatEvent(slimChatEventEnabled, followUpConfig.followUpThreadId)
     return followUpConfig
   }
   const followUpRelay = new FollowUpRelay({
@@ -148,6 +152,14 @@ export async function createDotServer({
     config: followUpConfig,
   })
   const files = createAttachments({ runner, dir: path.join(path.dirname(store.path), 'attachments'), ...attachmentOptions })
+  let slimChatEventEnabled = slimChatEvent === true
+  let discoverEnabled = handleServerDiscover === true
+  const applyExperimentConfig = (patch = {}) => {
+    if (Object.hasOwn(patch, 'slimChatEvent')) slimChatEventEnabled = patch.slimChatEvent === true
+    if (Object.hasOwn(patch, 'handleServerDiscover')) discoverEnabled = patch.handleServerDiscover === true
+    compat?.setSlimChatEvent(slimChatEventEnabled, followUpConfig.followUpThreadId)
+    mcp.handleServerDiscover = discoverEnabled
+  }
   await files.ready
   compat = new OpenAICompatServer({
     store,
@@ -171,6 +183,8 @@ export async function createDotServer({
     smoothStream,
     detachedTtlMs,
     continuity,
+    slimChatEvent,
+    followUpThreadId,
     onActivity: (kind, payload) => {
       if (kind === 'start') activity.start(payload.requestId, { threadId: payload.threadId })
       else if (kind === 'accepted') activity.markAccepted(payload.requestId)
@@ -186,6 +200,7 @@ export async function createDotServer({
     },
     telemetry,
   })
+  compat.setSlimChatEvent(slimChatEventEnabled, followUpConfig.followUpThreadId)
   if (watch) {
     watcher = new CompletionWatcher({
       store,
@@ -313,6 +328,7 @@ export async function createDotServer({
       next: {
         request_id: ticket.request_id,
         thread_id: ticket.thread_id,
+        text: ticket.text,
         instruction: NEXT_INSTRUCTION,
       },
     }
@@ -413,6 +429,7 @@ export async function createDotServer({
     followUpRelay,
     getFollowUpConfig: () => followUpConfig,
     setFollowUpConfig: (patch = {}) => applyFollowUpConfig(patch),
+    setExperimentConfig: (patch) => applyExperimentConfig(patch),
     setDefaultNotifyThreadId: (value) => { notifyThreadId = typeof value === 'string' ? value : '' },
     getDefaultNotifyThreadId: () => notifyThreadId,
     async listen() {

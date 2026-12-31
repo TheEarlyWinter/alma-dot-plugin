@@ -127,6 +127,8 @@ export async function activate(context) {
     defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
     allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
     followUpHoldSec: Number(await context.settings.get('followUpHoldSec', 0)),
+    slimChatEvent: await context.settings.get('slimChatEvent', false),
+    handleServerDiscover: await context.settings.get('handleServerDiscover', false),
     followUpThreadId: await context.settings.get('followUpThreadId', ''),
     followUpClaimSec: Number(await context.settings.get('followUpClaimSec', 10)),
     followUpMaxChain: Number(await context.settings.get('followUpMaxChain', 4)),
@@ -234,6 +236,8 @@ export async function activate(context) {
   // resurrect a superseded value.
   const LIVE_SETTING_KEYS = [
     ['followUpHoldSec', 0, (patch, value) => { patch.followUpHoldSec = Number(value) }],
+    ['slimChatEvent', false, (patch, value) => { patch.slimChatEvent = Boolean(value) }],
+    ['handleServerDiscover', false, (patch, value) => { patch.handleServerDiscover = Boolean(value) }],
     ['followUpThreadId', '', (patch, value) => { patch.followUpThreadId = value }],
     ['followUpClaimSec', 10, (patch, value) => { patch.followUpClaimSec = Number(value) }],
     ['followUpMaxChain', 4, (patch, value) => { patch.followUpMaxChain = Number(value) }],
@@ -251,7 +255,12 @@ export async function activate(context) {
           for (const [key, fallback, apply] of LIVE_SETTING_KEYS) {
             if (changed.has(key)) apply(patch, await context.settings.get(key, fallback))
           }
+          const experimentPatch = {}
+          for (const key of ['slimChatEvent', 'handleServerDiscover']) {
+            if (changed.has(key)) experimentPatch[key] = await context.settings.get(key, false)
+          }
           if (Object.keys(patch).length) server.setFollowUpConfig(patch)
+          if (Object.keys(experimentPatch).length) server.setExperimentConfig(experimentPatch)
           if (changed.has('defaultNotifyThreadId')) {
             server.setDefaultNotifyThreadId(await context.settings.get('defaultNotifyThreadId', ''))
           }

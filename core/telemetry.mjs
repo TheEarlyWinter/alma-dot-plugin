@@ -9,7 +9,7 @@ const ALLOWED_KEYS = [
   'elapsed_since_webhook_done_ms', 'first_mcp_ms', 'total_ms',
   'http_status', 'delivered_count', 'rpc_method', 'tool_name',
   'sequence', 'progress_count', 'first_body_ms', 'context_removed', 'text_length', 'status', 'ok', 'error',
-  'hold_ms', 'hold_outcome', 'relay_outcome', 'chain_depth',
+  'hold_ms', 'hold_outcome', 'relay_outcome', 'chain_depth', 'payload_bytes',
 ]
 
 function roundMs(value) {
@@ -73,7 +73,7 @@ export class LatencyLogger {
       context_removed: contextRemoved, text_length: textLength })
   }
 
-  markWebhookStart({ eventId, kind, requestId, taskId, t0Mono, postStartMono = this.nowMono() }) {
+  markWebhookStart({ eventId, kind, requestId, taskId, t0Mono, payload_bytes, postStartMono = this.nowMono() }) {
     const state = requestId ? (this.#tracked.get(requestId) || { t0Mono: t0Mono ?? postStartMono, requestId }) : { t0Mono: t0Mono ?? postStartMono, taskId }
     state.eventId = eventId
     state.kind = kind
@@ -89,6 +89,7 @@ export class LatencyLogger {
       request_id: requestId,
       task_id: taskId,
       event_id: eventId,
+      payload_bytes,
       elapsed_ms: t0Mono != null ? roundMs(postStartMono - t0Mono) : undefined,
     })
   }

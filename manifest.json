@@ -113,6 +113,16 @@
           "default": [],
           "description": "Legacy fallback targets. The first is used when no default is configured. Explicit thread IDs are not restricted by this list."
         },
+        "slimChatEvent": {
+          "type": "boolean",
+          "default": false,
+          "description": "Experimental: omit recent and cross-thread context from short text-only chat events; optionally pin to followUpThreadId."
+        },
+        "handleServerDiscover": {
+          "type": "boolean",
+          "default": false,
+          "description": "Experimental: respond to compliant MCP server/discover requests."
+        },
         "followUpHoldSec": {
           "type": "number",
           "default": 0,

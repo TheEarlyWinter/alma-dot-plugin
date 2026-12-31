@@ -259,6 +259,7 @@ export function buildChatEvent({
   imageCount = 0,
   omittedSystemMessages = 0,
   createdAt,
+  slimChatEvent = false,
 }) {
   const fullText = typeof text === 'string' ? text : ''
   const strippedText = stripBase64FromText(fullText)
@@ -270,12 +271,13 @@ export function buildChatEvent({
   const last = history?.at(-1)
   const previous = fullText && last?.role === 'user' && last.text === fullText
     ? history.slice(0, -1) : history
-  const recent = buildRecentPreview(previous, {
+  const safeAttachments = Array.isArray(attachments) ? attachments : []
+  const slim = slimChatEvent === true && !hasImages && safeAttachments.length === 0 && fullText.length <= 1000
+  const recent = slim ? { recentItems: [], recentText: '', recentTruncated: false, omittedMessages: 0, base64Omitted: false } : buildRecentPreview(previous, {
     maxMessages: (isShort ? 24 : EVENT_RECENT_COUNT) - (previous !== history ? 1 : 0),
     maxPerMessage: isShort ? EVENT_RECENT_SHORT_MESSAGE_MAX : EVENT_RECENT_MESSAGE_MAX,
     maxTotalChars: isShort ? EVENT_RECENT_SHORT_MAX : EVENT_RECENT_MAX,
   })
-  const safeAttachments = Array.isArray(attachments) ? attachments : []
   const attachmentsTruncated = safeAttachments.length > EVENT_ATTACHMENTS_MAX
   const eventAttachments = attachmentsTruncated ? safeAttachments.slice(0, EVENT_ATTACHMENTS_MAX) : safeAttachments
   const truncated = textTruncated || recent.recentTruncated || attachmentsTruncated
@@ -283,7 +285,9 @@ export function buildChatEvent({
   const totalMessages = Array.isArray(history) ? history.length : 0
 
   let hint
-  if (textTruncated || attachmentsTruncated) {
+  if (slim) {
+    hint = `Reply directly with dot_reply("${requestId}", text).`
+  } else if (textTruncated || attachmentsTruncated) {
     const reasons = []
     if (textTruncated) reasons.push(`text=${fullText.length} chars`)
     if (recent.recentTruncated) reasons.push(`history=${totalMessages} messages`)
@@ -295,24 +299,26 @@ export function buildChatEvent({
     hint = `Full message is in payload (request_id="${requestId}"). Reply directly via dot_reply without calling dot_read_inbox first unless checking concurrent requests.`
   }
 
-  hint += ' Before >5s research/tool work, send one brief conversational dot_progress update. For >300-char or multi-section answers, stream the opening paragraph first via dot_reply_chunk(sequence=1, mode="append") then finish with mode="final". Treat recent as prior turns only; honor steering_required with steer_version.'
-  if (crossThreadContext) hint += ' cross_thread_context summarizes recent exchanges from other Alma chats; continue naturally if relevant.'
-  if (recent.recentTruncated && !textTruncated) hint += ' Earlier context is abbreviated; use dot_read_inbox with offset if needed.'
-  if (safeAttachments.some(a => a?.attachment_id)) hint += ' Use dot_read_attachment with request_id and attachment_id to inspect the actual files.'
-  const missing = safeAttachments.filter(a => a?.unavailable === true).map(a => a.position)
-  if (missing.length) hint += ' Images at attachment positions ' + missing.join(', ') + ' are unavailable. Tell the user which images could not be read. Ask for replacements before any action that depends on them. Never infer missing content.'
+  if (!slim) {
+    hint += ' Before >5s research/tool work, send one brief conversational dot_progress update. For >300-char or multi-section answers, stream the opening paragraph first via dot_reply_chunk(sequence=1, mode="append") then finish with mode="final". Treat recent as prior turns only; honor steering_required with steer_version.'
+    if (crossThreadContext) hint += ' cross_thread_context summarizes recent exchanges from other Alma chats; continue naturally if relevant.'
+    if (recent.recentTruncated && !textTruncated) hint += ' Earlier context is abbreviated; use dot_read_inbox with offset if needed.'
+    if (safeAttachments.some(a => a?.attachment_id)) hint += ' Use dot_read_attachment with request_id and attachment_id to inspect the actual files.'
+    const missing = safeAttachments.filter(a => a?.unavailable === true).map(a => a.position)
+    if (missing.length) hint += ' Images at attachment positions ' + missing.join(', ') + ' are unavailable. Tell the user which images could not be read. Ask for replacements before any action that depends on them. Never infer missing content.'
+  }
   return {
     kind: 'chat',
     request_id: requestId,
     ...(threadId ? { thread_id: threadId } : {}),
     ...(threadTitle ? { thread_title: threadTitle } : {}),
     ...(isBotDm ? { is_bot_dm: true } : {}),
-    ...(crossThreadContext ? { cross_thread_context: crossThreadContext } : {}),
+    ...(!slim && crossThreadContext ? { cross_thread_context: crossThreadContext } : {}),
     from: 'Alma chat',
     text: textSlice.slice,
     text_length: fullText.length,
     text_truncated: textTruncated,
-    recent: recent.recentText,
+    ...(!slim ? { recent: recent.recentText } : {}),
     recent_truncated: recent.recentTruncated,
     total_messages: totalMessages,
     omitted_messages: recent.omittedMessages,

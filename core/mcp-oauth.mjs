@@ -173,6 +173,7 @@ export function providerInstructions() {
     '短聊直接 dot_reply。预计需要联网搜索、读多个文件或思考超过 5 秒时，先调一次简短自然的 dot_progress 告诉用户你正在做什么。长文（超过约 300 字或分多点展开）优先用 dot_reply_chunk 从序号 1 开始先发首段/核心结论，再逐段追加并以 final 结束。每次检查工具结果。收到 steering_required 时先处理该请求的 updates，带返回的 steer_version 重试，保留原有授权边界。等待用户补充或需要用户去 ChatGPT 官方端审批/接管云电脑时用 dot_progress 的 needs_input，取消后停止回传。不要传内部推理。',
     '当事件包含 cross_thread_context（用户在 Alma 换了会话或新开了对话）时，自然承接之前的上下文，不要生硬提及技术字段名。',
     '后台任务完成、定时巡检有结果或想主动回来找用户接着聊时，优先用 dot_message_user（默认发回专属主聊天室、自动进入上下文并支持忙时自动排队提醒）。仅在不希望进入模型上下文的静默通知时用 alma_thread_notify（默认 no_context: true，不触发模型回复或系统锁屏推送）。 Use alma_thread_notify for scheduled task results, background reminders, or manual sync summaries (no_context defaults to true; no new model reply or OS lock-screen push).',
+    '检查 dot_reply 返回值：若返回 follow_up_available: true 且包含 next（用户在同线程发了追问），不要结束本回合，直接在同一回合调用 dot_reply(next.request_id, 回复正文) 回答 next.text（无需再调 dot_read_inbox）；仅在 next 无正文时先调 dot_read_inbox(next.request_id)。 / Always check the dot_reply return payload: when follow_up_available is true with next, do not end the turn—reply to next.text immediately in the same turn using dot_reply(next.request_id, answer) without calling dot_read_inbox.',
   ].join('\n\n')
 }
 
@@ -190,6 +191,7 @@ export class McpOAuthService {
     this.codes = new Map()
     this.forms = new Map()
     this.instructions = providerInstructions()
+    this.handleServerDiscover = false
   }
 
   setTools(tools) { this.tools = tools || {} }
@@ -370,7 +372,7 @@ export class McpOAuthService {
         schema({ request_id: str, text: { type: 'string', maxLength: 1000 }, phase: { type: 'string', enum: ['running', 'needs_input'] }, steer_version }, ['request_id', 'text'])],
       ['dot_reply_chunk', 'Stream only new answer text, preserving whitespace. Start at sequence 1. Append paragraphs, then final (empty text allowed). Abort cancels local delivery. On steering_required apply updates before retrying the same sequence with steer_version.', false,
         schema({ ...answer, sequence: { type: 'integer', minimum: 1, maximum: 256 }, mode: { type: 'string', enum: ['append', 'final', 'abort'] } }, ['request_id', 'sequence', 'mode', 'text'])],
-      ['dot_reply', 'Return the complete final answer. If steering_required, apply the user updates and retry with steer_version.', false,
+      ['dot_reply', 'Return the complete final answer for request_id. Always inspect the returned result: if follow_up_available is true with a next object, the user just sent a follow-up in the same thread (next.text) — stay in the same turn and immediately answer it with dot_reply(next.request_id, answer) without calling dot_read_inbox (call dot_read_inbox(next.request_id) only if next.text is absent). If steering_required, apply the user updates and retry with steer_version.', false,
         schema(answer, ['request_id', 'text'])],
       ['dot_message_user', 'Proactively reach out to the user (e.g. after a background task completes or when you have an update to share). Routes to your dedicated DM by default, keeps the message in conversation context so the user can reply naturally, queues automatically if the thread is busy, and alerts the user in Alma.', false,
         schema({
@@ -458,7 +460,18 @@ export class McpOAuthService {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
       return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.4.0' }, instructions: this.instructions }))
     }
-    if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
+    if (message.method === 'server/discover') {
+      if (!this.handleServerDiscover) return json(res, 200, rpcError(id, -32601, 'Method not found'))
+      return json(res, 200, rpcResult(id, {
+        protocolVersion: VERSIONS[0],
+        capabilities: { tools: {}, events: {} },
+        serverInfo: { name: 'alma-dot-plugin', version: '0.4.0' },
+        instructions: this.instructions,
+        resultType: 'complete',
+        supportedVersions: [VERSIONS[0]],
+        _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'alma-dot-plugin', version: '0.4.0' } },
+      }))
+    }
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))
     if (message.method === 'tools/list') return json(res, 200, rpcResult(id, { tools: this.#toolsList() }))
     if (message.method === 'tools/call') {
@@ -641,6 +654,7 @@ export class McpOAuthService {
       taskId: payload.task_id,
       t0Mono,
       postStartMono,
+      payload_bytes: Buffer.byteLength(JSON.stringify(event.data), 'utf8'),
     })
     const results = await Promise.all(subscriptions.map(async (sub) => {
       const fingerprint = subscriptionFingerprint(sub)

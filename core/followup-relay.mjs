@@ -35,7 +35,7 @@
 import { performance } from 'node:perf_hooks'
 
 const NEXT_INSTRUCTION =
-  'User sent a follow-up in the same thread right now. Immediately call dot_read_inbox(request_id) and answer with dot_reply(request_id, text) in this same turn.'
+  'The user just sent this follow-up message in the same thread while you were finishing. Do NOT end your turn yet: immediately answer next.text in this same turn by calling dot_reply(request_id=next.request_id, text=...) directly (no need to call dot_read_inbox).'
 
 function clampNumber(value, min, max, fallback) {
   const n = Number(value)
@@ -135,6 +135,7 @@ export class FollowUpRelay {
     if (Array.isArray(event?.attachments) && event.attachments.length > 0) return false
     if (event?.has_images || event?.truncated) return false
     if (typeof event?.text !== 'string' || !event.text.trim()) return false
+    if (event.text.length > 1000 || event.text_truncated) return false
     return true
   }
 
@@ -234,6 +235,7 @@ export class FollowUpRelay {
     const ticket = {
       request_id: event.request_id,
       thread_id: window.thread_id,
+      text: event.text,
       chainDepth: window.chainDepth + 1,
     }
     window.settle(ticket, 'followed_up')
@@ -349,13 +351,20 @@ export class FollowUpRelay {
   // A final dot_reply then disarms it via the normal path below.
   noteProgress(requestId, { clientId } = {}) {
     const claim = this.claims.get(requestId)
+    let settledClaimDepth = null
     if (claim && (!claim.clientId || claim.clientId === clientId)) {
+      settledClaimDepth = claim.chainDepth
       claim.finish(true)
       this.#rememberDepth(requestId, claim.chainDepth)
       this.#armWatchdog(requestId, claim)
     }
     const entry = this.watchdogs.get(requestId)
-    if (!entry) return
+    if (!entry) {
+      if (settledClaimDepth !== null && this.config.watchdogMs === 0) {
+        this.#recordRelay(requestId, 'replied_via_relay', settledClaimDepth)
+      }
+      return
+    }
     this.#clearWatchdog(requestId)
     this.#recordRelay(requestId, 'replied_via_relay', entry.chainDepth)
   }
@@ -363,8 +372,6 @@ export class FollowUpRelay {
   noteCancelled(requestId) {
     const claim = this.claims.get(requestId)
     if (claim) {
-      clearTimeout(claim.timer)
-      this.claims.delete(requestId)
       claim.finish(false)
     }
     const entry = this.watchdogs.get(requestId)

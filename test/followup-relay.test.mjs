@@ -64,6 +64,15 @@ async function callMcpTool(server, token, name, args = {}, { signal } = {}) {
   return body.result?.structuredContent
 }
 
+async function callMcpRpc(server, token, method) {
+  const res = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 11, method }),
+  })
+  return res.json()
+}
+
 async function startTest(t, { followUp } = {}) {
   const dir = await makeTempDir()
   const events = []
@@ -179,7 +188,8 @@ test('normal relay: SSE ends first, next claims the follow-up, one webhook total
   assert.equal(outcome.ok, true)
   assert.equal(outcome.follow_up_available, true)
   assert.equal(outcome.next.thread_id, THREAD)
-  assert.match(outcome.next.instruction, /dot_read_inbox/)
+  assert.equal(outcome.next.text, 'turn two follow up')
+  assert.match(outcome.next.instruction, /dot_reply/)
   assert.notEqual(outcome.next.request_id, e1.request_id)
 
   // A different OAuth client must not be able to claim the held event.
@@ -196,6 +206,76 @@ test('normal relay: SSE ends first, next claims the follow-up, one webhook total
   assert.ok(log.includes('"relay_outcome":"replied_via_relay"'), 'telemetry records the relayed reply')
   assert.ok(log.includes('"hold_outcome":"followed_up"'), 'telemetry records the followed-up hold')
 })
+
+test('follow-up over 1000 chars bypasses inline relay and uses normal webhook', async (t) => {
+  const h = await startTest(t, { followUp: relayOn({ followUpHoldSec: 2 }) })
+  const first = h.chatRequest('long guard first')
+  const firstEvent = await waitFor(() => h.chatEvents()[0])
+  const replyP = callMcpTool(h.server, h.auth.token, 'dot_reply', { request_id: firstEvent.request_id, text: 'answer one' })
+  await (await first).text()
+  const longText = 'x'.repeat(1001)
+  const second = h.chatRequest(longText)
+  const secondEvent = await waitFor(() => h.chatEvents()[1])
+  assert.equal(secondEvent.text_truncated, false)
+  const outcome = await replyP
+  assert.equal(outcome.follow_up_available, undefined)
+  await callMcpTool(h.server, h.auth.token, 'dot_reply', { request_id: secondEvent.request_id, text: 'long answer' })
+  assert.match(await (await second).text(), /long answer/)
+  assert.equal(h.chatEvents().length, 2)
+})
+
+test('slimChatEvent is pinned to PROBE and materially reduces payload without changing other threads', async (t) => {
+  const h = await startTest(t, { followUp: { slimChatEvent: true, followUpThreadId: PROBE } })
+  const request = async (text, threadId) => fetch(`http://127.0.0.1:${h.server.port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${h.server.localApiKey}`, 'content-type': 'application/json', 'x-alma-thread-id': threadId },
+    body: JSON.stringify({ model: 'dot', stream: true, messages: [
+      ...Array.from({ length: 8 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `historical message ${i} ${'z'.repeat(300)}` })),
+      { role: 'user', content: text },
+    ] }),
+  })
+  const probeResponse = request('short probe', PROBE)
+  const probeEvent = await waitFor(() => h.chatEvents()[0])
+  await callMcpTool(h.server, h.auth.token, 'dot_reply', { request_id: probeEvent.request_id, text: 'probe ack' })
+  await (await probeResponse).text()
+  assert.equal('recent' in probeEvent, false)
+  assert.equal('cross_thread_context' in probeEvent, false)
+  assert.equal(probeEvent.hint, `Reply directly with dot_reply("${probeEvent.request_id}", text).`)
+
+  const otherResponse = request('short ordinary', THREAD)
+  const otherEvent = await waitFor(() => h.chatEvents()[1])
+  assert.equal(typeof otherEvent.recent, 'string')
+  assert.ok(otherEvent.recent.length > 1000)
+  await callMcpTool(h.server, h.auth.token, 'dot_reply', { request_id: otherEvent.request_id, text: 'ordinary ack' })
+  await (await otherResponse).text()
+  await h.server.telemetry.flush()
+  const telemetryLog = await fs.readFile(h.server.latencyLogPath, 'utf8')
+  const entries = telemetryLog.trim().split('\n').map((line) => JSON.parse(line))
+  const sizes = entries.filter((entry) => entry.stage === 'webhook_post_start' && entry.kind === 'chat').map((entry) => entry.payload_bytes)
+  assert.ok(!telemetryLog.includes('short probe'))
+  assert.ok(!telemetryLog.includes('short ordinary'))
+  assert.equal(sizes.length, 2)
+  assert.ok(sizes[0] < sizes[1] / 2, `probe payload ${sizes[0]} should be substantially smaller than ${sizes[1]}`)
+  assert.ok(sizes.every(Number.isInteger))
+})
+
+test('server/discover stays unavailable by default and returns compliant result when enabled', async (t) => {
+  const h = await startTest(t)
+  const off = await callMcpRpc(h.server, h.auth.token, 'server/discover')
+  assert.equal(off.error.code, -32601)
+  h.server.setExperimentConfig({ handleServerDiscover: true })
+  const on = await callMcpRpc(h.server, h.auth.token, 'server/discover')
+  assert.equal(on.jsonrpc, '2.0')
+  assert.equal(on.id, 11)
+  assert.equal(on.result.resultType, 'complete')
+  assert.deepEqual(on.result.supportedVersions, ['2025-06-18'])
+  assert.ok(on.result._meta['io.modelcontextprotocol/serverInfo'])
+  assert.ok(on.result.protocolVersion)
+  assert.ok(on.result.capabilities.events)
+  assert.ok(on.result.serverInfo)
+  assert.ok(on.result.instructions)
+})
+
 
 test('chain cap: relay continues Turn1→Turn2→Turn3 then stops holding at followUpMaxChain', async (t) => {
   const h = await startTest(t, { followUp: relayOn({ followUpMaxChain: 2, followUpHoldSec: 3 }) })
@@ -386,6 +466,8 @@ test('settings.onDidChange hot-updates relay knobs and defaultNotifyThreadId wit
     followUpMaxChain: 4,
     replyWatchdogMs: 15000,
     defaultNotifyThreadId: THREAD,
+    handleServerDiscover: false,
+    slimChatEvent: false,
   }
   const settingsListeners = new Set()
   const context = {
@@ -433,13 +515,14 @@ test('settings.onDidChange hot-updates relay knobs and defaultNotifyThreadId wit
     await fireKeyChange('followUpThreadId', THREAD)
     await fireKeyChange('followUpClaimSec', 2)
     await fireKeyChange('followUpMaxChain', 2)
-    await fireKeyChange('replyWatchdogMs', 700)
+    await fireKeyChange('slimChatEvent', true)
+    await fireKeyChange('handleServerDiscover', true)
     await fireKeyChange('defaultNotifyThreadId', THREAD2)
-    await waitFor(() => server.getFollowUpConfig().enabled)
+    const discover = await callMcpRpc(server, auth.token, 'server/discover')
+    assert.ok(discover.result?.capabilities?.events)
+    assert.equal(server.getFollowUpConfig().enabled, true)
     assert.equal(server.getFollowUpConfig().followUpThreadId, THREAD)
     assert.equal(server.getDefaultNotifyThreadId(), THREAD2)
-
-    // The hot-updated default must actually route: a thread-less
     // alma_thread_notify resolves through the NEW default thread id.
     // Stub only the final delivery sink so the real resolve path runs.
     const notified = []
@@ -463,6 +546,7 @@ test('settings.onDidChange hot-updates relay knobs and defaultNotifyThreadId wit
       body: JSON.stringify({ model: 'dot', stream: true, messages: [{ role: 'user', content: 'hot one' }] }),
     })
     const e1 = await waitFor(() => events.find((e) => e.data?.kind === 'chat'))
+    assert.equal('recent' in e1.data, false)
     const replyP = callMcpTool(server, auth.token, 'dot_reply', { request_id: e1.data.request_id, text: 'hot answer one' })
     assert.match(await (await first).text(), /hot answer one/)
     const second = fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
@@ -508,7 +592,7 @@ test('no follow-up: dot_reply holds the full window then expires cleanly (never 
 })
 
 test('cloud skips dot_read_inbox and replies straight to next: claim settles, zero extra webhook', async (t) => {
-  const h = await startTest(t, { followUp: relayOn({ followUpClaimSec: 10, followUpHoldSec: 3 }) })
+  const h = await startTest(t, { followUp: relayOn({ followUpClaimSec: 10, followUpHoldSec: 3, replyWatchdogMs: 0 }) })
   const first = h.chatRequest('skip claim one')
   const e1 = await waitFor(() => h.chatEvents()[0])
   const replyP = callMcpTool(h.server, h.auth.token, 'dot_reply', { request_id: e1.request_id, text: 'skip answer one' })
@@ -516,6 +600,7 @@ test('cloud skips dot_read_inbox and replies straight to next: claim settles, ze
   const second = h.chatRequest('skip claim two')
   const outcome = await replyP
   assert.ok(outcome.next)
+  assert.equal(outcome.next.text, 'skip claim two')
   // No dot_read_inbox(next.request_id) at all: the cloud answers directly.
   const direct = await callMcpTool(h.server, h.auth.token, 'dot_reply', { request_id: outcome.next.request_id, text: 'skip answer two' })
   assert.equal(direct.ok, true)

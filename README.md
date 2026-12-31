@@ -311,7 +311,7 @@ alma-dot-plugin/
 npm test
 ```
 
-All **118 offline tests** run with zero external dependencies across 8 test files (`all`, `chat`, `cli`, `events`, `files`, `followup-relay`, `jobs`, `v040`), covering OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, plugin activation/disposal, and the experimental follow-up relay.
+All **121 offline tests** run with zero external dependencies across 8 test files (`all`, `chat`, `cli`, `events`, `files`, `followup-relay`, `jobs`, `v040`), covering OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, plugin activation/disposal, and the experimental follow-up relay.
 
 ### Experimental Held `dot_reply` follow-up relay
 
@@ -319,6 +319,10 @@ The Held `dot_reply` follow-up relay is experimental and **disabled by default**
 
 
 ---
+
+### 2A / 2B-2 MCP probe archive (disabled by default)
+
+These experiments are retained for evidence only; all switches remain off. `handleServerDiscover: true` was rejected by the OpenAI client for the custom `2025-06-18` discover response and aborted subsequent calls (No-Go; keep `-32601`). `slimChatEvent: true` reduced payloads from `2,173 B / 1,060 B` to `435 B` (-59% to -80%), but normal-turn first response was `10.29s` versus `11.87s / 9.43s` in controls, showing no significant independent speedup. In 2B-2 (refreshed `tools/list` contract, inline `next.text` in `dot_reply`, 20s claim window), B2 was precisely intercepted 2.80s after B1 and its body returned inline, but the cloud made 0 callbacks within 20.01s and `unclaimed_fallback` fired (No-Go). The suite now has 121 tests, including 17 experimental unit tests for followup-relay / 2A / 2B-2.
 
 ## Troubleshooting
 
