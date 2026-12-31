@@ -712,19 +712,24 @@ export class QuickFollowUpBridge {
         this.#recordTurn(request_id, 'client_rejected', { chainDepth: cur.chainDepth, steerVersion: cur.flow.steers.length })
         return { ok: false, reason: 'unavailable' }
       }
+      // Version gate BEFORE the duplicate check: a stale steer_version must always
+      // receive steering_required first, even while a hold window is still open.
+      const gate = checkVersion(cur.flow, steer_version)
+      if (gate) return buildSteerGate(cur.flow)
       // Retry of an already-accepted dot_reply while its hold window is still open:
       // kill the dead hold window immediately and return idempotent success.
+      // Compare against the version the hold window was actually opened with
+      // (cur.waiting.calledVersion) — cur.flow.steers.length may have moved on since.
       if (cur.waiting && !cur.waiting.settled && !cur.activeLocalId) {
-        const versionMatchesHeld = (steer_version === undefined && cur.flow.steers.length === 0) ||
-          steer_version === cur.flow.steers.length
+        const heldVersion = cur.waiting.calledVersion ?? 0
+        const versionMatchesHeld = (steer_version === undefined && heldVersion === 0) ||
+          steer_version === heldVersion
         if (versionMatchesHeld) {
           this.#settleWaiting(cur, null, 'duplicate_retry')
           this.#closeSession(cur, 'duplicate_retry')
           return { ok: true, request_id, duplicate: true }
         }
       }
-      const gate = checkVersion(cur.flow, steer_version)
-      if (gate) return buildSteerGate(cur.flow)
       if (!cur.activeLocalId) {
         return { ok: false, reason: 'request_not_pending', request_id }
       }
@@ -837,6 +842,21 @@ export class QuickFollowUpBridge {
         return { ok: false, reason: 'unavailable' }
       }
       if (cur.waiting && !cur.waiting.settled && !cur.activeLocalId) {
+        // Hold window is open and the previous local reply already finished:
+        // a stale steer_version must get steering_required first.
+        const holdGate = checkVersion(cur.flow, args?.steer_version)
+        if (holdGate) return buildSteerGate(cur.flow, { next_sequence: 1 })
+        // A retried `final` for the already-delivered reply is an idempotent
+        // duplicate: abort the dead hold window instead of stranding it until timeout.
+        const heldVersion = cur.waiting.calledVersion ?? 0
+        const versionMatchesHeld = (args?.steer_version === undefined && heldVersion === 0) ||
+          args?.steer_version === heldVersion
+        if (args?.mode === 'final' && versionMatchesHeld) {
+          this.#settleWaiting(cur, null, 'duplicate_retry')
+          this.#closeSession(cur, 'duplicate_retry')
+          return { ok: true, request_id, sequence: args.sequence, duplicate: true }
+        }
+        // append / abort (or a version mismatch) never belongs to a closed reply stream.
         return { ok: false, reason: 'request_not_pending', request_id }
       }
       const localId = cur.activeLocalId
@@ -975,7 +995,12 @@ export class QuickFollowUpBridge {
       return { ...res, request_id, ...direction(cur.flow) }
     }
     const lateClosed = this.#checkLateClosed(request_id, steer_version)
-    if (lateClosed) return lateClosed
+    if (lateClosed) {
+      // Progress for an already-closed/expired request is never an idempotent success:
+      // only an explicit cancel keeps request_cancelled, everything else is not pending.
+      if (lateClosed.reason === 'request_cancelled') return lateClosed
+      return { ok: false, reason: 'request_not_pending', request_id }
+    }
     return this.compat.progress(request_id, text, { phase, steer_version })
   }
 

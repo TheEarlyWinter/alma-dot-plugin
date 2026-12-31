@@ -131,7 +131,7 @@ test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via statu
     .filter(Boolean)
   assert.ok(contentChunks.length >= 2, 'long answer should smoothly stream across multiple SSE chunks')
   assert.equal(contentChunks.join(''), longReply)
-  assert.match(sse, /"alma_status":"正在翻看本地对话列表…"/, 'SSE should carry host-ready alma_status delta')
+  assert.doesNotMatch(sse, /"alma_status"/, 'SSE must not carry the removed alma_status delta')
   assert.equal(withProgressCalls, 0, 'ActivityTracker must NEVER invoke context.ui.withProgress')
   assert.equal(notifications.length, 0, 'needs_input / progress must NEVER trigger showNotification popups')
 })
