@@ -21,6 +21,11 @@ export function isDotChatTarget(target = {}) {
   if (model === 'plugin:alma-dot-plugin:chatgpt-dot:dot' || model.startsWith('plugin:alma-dot-plugin:chatgpt-dot:')) {
     return true
   }
+  // Alma host's thread.activated splits "plugin:alma-dot-plugin:chatgpt-dot:dot" at the first ":",
+  // yielding { providerId: "plugin", model: "alma-dot-plugin:chatgpt-dot:dot" }.
+  if ((!providerId || providerId === 'plugin') && (model === 'alma-dot-plugin:chatgpt-dot:dot' || model.startsWith('alma-dot-plugin:chatgpt-dot:'))) {
+    return true
+  }
   return false
 }
 

@@ -299,6 +299,12 @@ test('v0.4.2 UI visibility: isDotChatTarget matches only ChatGPT Dot provider/mo
   assert.equal(isDotChatTarget({ providerId: 'plugin:alma-dot-plugin:chatgpt-dot' }), true)
   assert.equal(isDotChatTarget({ model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' }), true)
   assert.equal(isDotChatTarget({ model: 'plugin:alma-dot-plugin:chatgpt-dot:custom' }), true)
+  // Real Alma host thread.activated splits on the first ":": providerId="plugin", model="alma-dot-plugin:chatgpt-dot:dot".
+  assert.equal(isDotChatTarget({ providerId: 'plugin', model: 'alma-dot-plugin:chatgpt-dot:dot' }), true)
+  assert.equal(isDotChatTarget({ providerId: 'plugin', model: 'alma-dot-plugin:chatgpt-dot:custom' }), true)
+  assert.equal(isDotChatTarget({ model: 'alma-dot-plugin:chatgpt-dot:dot' }), true)
+  assert.equal(isDotChatTarget({ providerId: 'plugin', model: 'other-plugin:foo:bar' }), false)
+  assert.equal(isDotChatTarget({ providerId: 'openai', model: 'alma-dot-plugin:chatgpt-dot:dot' }), false)
   assert.equal(isDotChatTarget({ model: 'deepseek:deepseek-chat', providerId: 'deepseek' }), false)
   assert.equal(isDotChatTarget({ model: 'gpt-4o', providerId: 'openai' }), false)
   assert.equal(isDotChatTarget({ model: 'dot' }), false)
@@ -410,7 +416,16 @@ test('v0.4.2 UI visibility & 0 popups: status bar and toolbar button show ONLY i
   assert.equal(harness.notifications.length, 0)
   handle.server.activity.finish('req_bg_1')
 
-  // Case C: Switching to Dot via thread.activated shows both; switching back to deepseek hides both.
+  // Case C: Switching to Dot via thread.activated shows both (including real Alma split payload);
+  // switching to another plugin or deepseek hides both immediately.
+  harness.emit('thread.activated', { threadId: 'thread_dot_host_split', title: 'Dot Split', providerId: 'plugin', model: 'alma-dot-plugin:chatgpt-dot:dot' })
+  assert.equal(harness.status.visible, true, 'real Alma thread.activated split payload must show status bar immediately')
+  assert.equal(harness.toolbar.visible, true, 'real Alma thread.activated split payload must show toolbar button immediately')
+
+  harness.emit('thread.activated', { threadId: 'thread_other_plugin', title: 'Other Plugin', providerId: 'plugin', model: 'other-plugin:foo:bar' })
+  assert.equal(harness.status.visible, false, 'other plugin thread.activated split payload must hide status bar')
+  assert.equal(harness.toolbar.visible, false, 'other plugin thread.activated split payload must hide toolbar button')
+
   harness.emit('thread.activated', { threadId: 'thread_dot_1', title: 'Dot DM', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
   assert.equal(harness.status.visible, true)
   assert.equal(harness.toolbar.visible, true)
