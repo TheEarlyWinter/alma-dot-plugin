@@ -102,7 +102,7 @@ curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.1","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.2","toolCount":24}
 ```
 
 ### 3. 配置公网反代 / 隧道（严格路径白名单）
@@ -182,10 +182,10 @@ alma bot create "ChatGPT Dot" \
 | 工具名 | 只读 | 说明 |
 | --- | :---: | --- |
 | `dot_read_inbox` | 是 | 读取等待 Dot 回复的 Alma 用户请求（含 `request_id`、正文与精简上下文，已过滤超长 system prompt）。 |
-| `dot_progress` | 否 | 向等待中的 Alma 对话推送实时活动状态（`alma_status` + 气泡/状态栏/可取消进度提示）。 |
+| `dot_progress` | 否 | 向等待中的 Alma 对话推送实时活动状态（`alma_status` + 气泡内进度 + Dot 专属底部状态栏，零自动弹窗）。 |
 | `dot_reply_chunk` | 否 | 分段流式输出长回复（`kind: "delta" \| "final"`），配合本地平滑微流式逐段呈现。 |
 | `dot_reply` | 否 | 按精确 `request_id` 将最终回复写回对应的 Alma 对话。 |
-| `dot_message_user` | 否 | 主动发消息联系用户（默认路由到 Dot 专属 DM 且 `in_context: true`，忙时自动排队并触发提醒）。 |
+| `dot_message_user` | 否 | 主动发消息联系用户（默认路由到 Dot 专属 DM 且 `in_context: true`，忙时自动排队，无自动弹窗打扰）。 |
 | `alma_list_workspaces` | 是 | 列出本机 Herdr 工作区与当前编码会话状态。 |
 | `alma_list_models` | 是 | 列出 Alma 已配置的模型提供方与可用模型。 |
 | `alma_list_threads` | 是 | 列出可见 Alma 线程元数据，或按关键词跨线程搜索发现目标线程。 |
@@ -223,11 +223,13 @@ alma bot create "ChatGPT Dot" \
 | `instantAck` | `true` | 流式回复中在 webhook 送达 OpenAI 后立即输出可折叠状态提示（`reasoning_content`），减少空等感。 |
 | `defaultNotifyThreadId` | `""` | `alma_thread_notify` 省略 `thread_id` 时使用的默认线程。 |
 | `allowedNotifyThreadIds` | `[]` | 兼容旧设置，仅用首项作为备用目标。 |
-| `quickFollowUpSeconds` | `90` | 同回合快速追问挂起秒数（`0–105`，默认 `90`）。仅当同时配置了有效 `quickFollowUpThreadId` 且大于 `0` 时启用；支持热更新，无需重启。 |
-| `quickFollowUpThreadId` | `""` | 显式启用快速追问窗口的单个 Alma 线程 ID；留空则全部聊天默认关闭，其他线程不受影响。 |
+| `quickFollowUpSeconds` | `90` | 同回合快速追问挂起秒数（`0–105`，默认 `90`），默认对所有正常流式 Dot 对话自动生效；设为 `0` 可全局关闭；支持热更新，无需重启。 |
+| `quickFollowUpThreadId` | `""` | 可选的单线程过滤 ID。留空（`""`）或填 `"*"` 自动对所有正常 Dot 会话按线程独立生效；填单个合法线程 ID 则仅限定该线程；非空非法值自动 fail-closed 关闭，防止拼写错误误放宽范围。 |
 | `enabled` | `true` | 是否启用本地 Provider 与完工监听器。 |
 
-**同回合快速追问窗口（`quickFollowUpSeconds` / `quickFollowUpThreadId`）**：默认关闭（`quickFollowUpThreadId` 为空）。启用后，每一轮本地回复仍立即正常结束 SSE，不转圈、不锁普通聊天框；仅挂起已送达回复的 MCP 响应最多 90 秒，在同一线程收到真正相邻的纯文本下一句时，沿用同一云端 `request_id` 与严格递增的 `steer_version` 通过真实 `steering_required` 交出补充。其他线程、带附件/图片、超长/截断、分支重生成或并发请求均直接走普通 webhook；一旦已通过 `steering_required` 交出，绝不因静默、连接不确定或重启而重复补发 webhook（杜绝写操作重复执行），超时未确认时明确提示用户并安全结束本轮。
+**同回合快速追问窗口（`quickFollowUpSeconds` / `quickFollowUpThreadId`）**：`0.4.2` 起默认对所有正常交互式流式 Dot 会话自动启用 90 秒快速追问（无需绑定专属 DM；`quickFollowUpThreadId` 留空或 `"*"` 即生效全会话，设 `quickFollowUpSeconds: 0` 可全局关闭，填写单个合法线程 ID 可选限定单窗）。每一轮本地回复仍立即正常结束 SSE，不转圈、不锁普通聊天框；仅按线程独立挂起已送达回复的 MCP 响应最多 90 秒（最多并行保留 4 个持窗会话，满额时仅淘汰最早的空闲持窗、绝不中断正在等云端回复的活跃会话），在同一线程收到真正相邻的纯文本下一句时，沿用该线程自己的云端 `request_id` 与严格递增的 `steer_version` 通过真实 `steering_required` 交出补充，不同线程严格隔离不串话。非流式请求、带附件/图片、正文或附件截断、跨线程摘要切换、分支重生成或同线程并发请求均直接走普通 webhook；一旦已通过 `steering_required` 交出，绝不因静默、连接不确定或重启而重复补发 webhook（杜绝写操作重复执行），超时未确认时明确提示用户并安全结束本轮。
+
+**零自动弹窗与仅 Dot 界面显示**：`0.4.2` 起彻底取消思考浮窗、`needs_input`、主动消息与订阅到期的自动弹窗；底部 Dot 状态栏与快捷控制按钮**仅在 ChatGPT Dot 会话界面显示**，切到其他模型聊天时自动彻底隐藏，不打扰日常使用。
 
 显式指定 `thread_id` 可以通知任意有效 Alma 线程。任务通知应传来源 ID。省略时使用配置的默认目标、旧名单首项或唯一已知 Dot 线程，存在歧义时拒绝发送。长通知自动分段。重试请复用 `idempotency_key`。
 
@@ -278,11 +280,11 @@ alma-dot-plugin/
 ├── main.ts                   # 插件入口，导出 activate()
 ├── package.json              # 零依赖 ESM 包与测试脚本
 ├── core/
-│   ├── plugin.mjs            # Provider 注册、状态栏订阅监控、到期提醒与控制面板
+│   ├── plugin.mjs            # Provider 注册、仅 Dot 界面显示的状态栏与工具栏按钮、控制面板
 │   ├── server.mjs            # 本地回环 HTTP 服务（/v1/*、/oauth/*、/.well-known/*、/mcp）
 │   ├── mcp-oauth.mjs         # OAuth 2.1（PKCE/DCR/RFC 9207）+ MCP 2025-06-18 + MCP Events
 │   ├── openai-compat.mjs     # OpenAI 兼容 SSE/JSON 桥接与断流迟到回复续接
-│   ├── quick-followup.mjs    # 显式启用的单线程云端 steering_required 快速追问桥接（默认关闭）
+│   ├── quick-followup.mjs    # 按线程独立映射的云端 steering_required 快速追问桥接（默认 90s 全会话生效）
 │   ├── chat-attachments.mjs  # 入站图文附件提取与局部坏图降级
 │   ├── chat-history.mjs      # 无损上下文切片、截断标记与收件箱分页
 │   ├── chat-pending.mjs      # 待回复请求持久化与重启恢复队列

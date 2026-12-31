@@ -11,6 +11,19 @@ function disposeOf(value) {
   return () => {}
 }
 
+export function isDotChatTarget(target = {}) {
+  if (!target || typeof target !== 'object') return false
+  const providerId = typeof target.providerId === 'string' ? target.providerId.trim() : ''
+  if (providerId === 'chatgpt-dot' || providerId === 'plugin:alma-dot-plugin:chatgpt-dot') {
+    return true
+  }
+  const model = typeof target.model === 'string' ? target.model.trim() : ''
+  if (model === 'plugin:alma-dot-plugin:chatgpt-dot:dot' || model.startsWith('plugin:alma-dot-plugin:chatgpt-dot:')) {
+    return true
+  }
+  return false
+}
+
 // The text CLI omits tab_id. Only the watcher needs this identity, not the
 // public chat list. Fall back to the CLI for older versions of Alma.
 export function createWatcherRunner(runner, base = process.env.ALMA_API_URL || 'http://127.0.0.1:23001') {
@@ -58,9 +71,8 @@ export function subscriptionStatus(records, now = Date.now()) {
   return { label, details: routes.map(r => r.detail).join(' ｜ '), alerts }
 }
 
-export function monitorSubscriptions({ server, status, ui, logger, now = Date.now, intervalMs = 60000 }) {
+export function monitorSubscriptions({ server, status, logger, now = Date.now, intervalMs = 60000 }) {
   let stopped = false, inFlight, lastText, latestSummary = null
-  let notified = new Set()
   const baseLabel = (summary) => {
     const name = server.getDisplayName?.() || 'Dot'
     const friendly = summary.label === '已订阅' ? '在线' : summary.label
@@ -86,13 +98,6 @@ export function monitorSubscriptions({ server, status, ui, logger, now = Date.no
       renderStatus()
       lastText = summary.details
     }
-    const key = r => [r.kind, r.end, r.state].join('/')
-    const fresh = summary.alerts.filter(r => !notified.has(key(r)))
-    if (fresh.length) {
-      await ui.showNotification('AlmaDot · ' + fresh.map(r => r.detail).join(' ｜ ') +
-        '。请在 ChatGPT 的 Dot 中核对 dot.event 续订状态。', { type: 'warning', duration: 15000 })
-    }
-    notified = new Set(summary.alerts.map(key))
     return summary
   }
   function refresh() {
@@ -111,6 +116,7 @@ export async function activate(context) {
   const enabled = await context.settings.get('enabled', true)
   if (!enabled) return { dispose() {} }
   const almaApiBase = process.env.ALMA_API_URL || 'http://127.0.0.1:23001'
+  const rawQuickFollowUpSec = await context.settings.get('quickFollowUpSeconds', 90)
   const config = {
     baseUrl: await context.settings.get('baseUrl', 'https://dot.example.com'),
     port: Number(await context.settings.get('port', 49725)),
@@ -126,7 +132,7 @@ export async function activate(context) {
     dotWebUrl: await context.settings.get('dotWebUrl', 'https://chatgpt.com'),
     defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
     allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
-    quickFollowUpSeconds: Number(await context.settings.get('quickFollowUpSeconds', 90)),
+    quickFollowUpSeconds: rawQuickFollowUpSec === '' || rawQuickFollowUpSec == null ? 90 : Number(rawQuickFollowUpSec),
     quickFollowUpThreadId: await context.settings.get('quickFollowUpThreadId', ''),
     almaApiBase,
   }
@@ -158,14 +164,13 @@ export async function activate(context) {
     getSDKConfig: async () => ({ apiKey: server.localApiKey, baseURL: `http://127.0.0.1:${server.port}/v1` }),
   })
 
+  let disposed = false
   const status = context.ui.createStatusBarItem({ id: 'status', alignment: 'left', priority: 70 })
   status.text = `${server.getDisplayName?.() || 'Dot'} · 连接中`
   status.tooltip = `ChatGPT Dot loopback provider on 127.0.0.1:${server.port}`
   status.command = `${context.id}.openPanel`
-  const monitor = monitorSubscriptions({ server, status, ui: context.ui, logger: context.logger })
-  monitorRef = monitor
-  await monitor.refresh()
-  status.show()
+  // Hide immediately so Dot chrome never flashes on non-Dot chats.
+  status.hide?.()
 
   const p = server.oauthCredentials
   const displayName = server.getDisplayName?.() || 'ChatGPT Dot'
@@ -181,12 +186,95 @@ export async function activate(context) {
         onClick: () => (panel.toggle ? panel.toggle() : panel.show()),
       })
     : null
+  // createToolbarButton starts visible:true in Alma host; explicitly hide until a Dot chat is active.
+  toolbarBtn?.hide?.()
+
+  const monitor = monitorSubscriptions({ server, status, logger: context.logger })
+  monitorRef = monitor
+  await monitor.refresh()
+
+  let visibilitySeq = 0
+  let activeThreadId = null
+  const applyDotUiVisibility = (visible) => {
+    if (disposed) return
+    if (visible) {
+      monitor.renderStatus()
+      status.show?.()
+      toolbarBtn?.show?.()
+    } else {
+      status.hide?.()
+      toolbarBtn?.hide?.()
+    }
+  }
+  const syncVisibilityFromHook = (input, { trackThread = false, requireActiveMatch = false } = {}) => {
+    if (disposed) return
+    const threadId = typeof input?.threadId === 'string' && input.threadId ? input.threadId : null
+    if (requireActiveMatch && (!activeThreadId || !threadId || threadId !== activeThreadId)) return
+    if (trackThread && threadId) activeThreadId = threadId
+    const hasModel = typeof input?.model === 'string' && input.model.trim().length > 0
+    const hasProvider = typeof input?.providerId === 'string' && input.providerId.trim().length > 0
+    if (hasModel || hasProvider) {
+      visibilitySeq++
+      applyDotUiVisibility(isDotChatTarget({ model: input?.model, providerId: input?.providerId }))
+      return
+    }
+    if (requireActiveMatch) return
+    const seq = ++visibilitySeq
+    if (!threadId || typeof context.chat?.getThread !== 'function') {
+      applyDotUiVisibility(false)
+      return
+    }
+    void Promise.resolve()
+      .then(() => context.chat.getThread(threadId))
+      .catch(() => null)
+      .then((thread) => {
+        if (disposed || seq !== visibilitySeq) return
+        applyDotUiVisibility(Boolean(thread && isDotChatTarget(thread)))
+      })
+  }
 
   const extraHooks = []
   if (typeof context.events?.on === 'function') {
-    for (const evName of ['thread.activated', 'thread.created']) {
+    extraHooks.push(context.events.on('thread.activated', (input) => {
+      if (input?.threadId && input?.title) server.continuity?.rememberThreadTitle(input.threadId, input.title)
+      syncVisibilityFromHook(input, { trackThread: true })
+    }))
+    extraHooks.push(context.events.on('thread.created', (input) => {
+      if (input?.threadId && input?.title) server.continuity?.rememberThreadTitle(input.threadId, input.title)
+      const createdId = typeof input?.threadId === 'string' && input.threadId ? input.threadId : null
+      if (!createdId || typeof context.chat?.getActiveThread !== 'function') return
+      const observedSeq = visibilitySeq
+      void Promise.resolve()
+        .then(() => context.chat.getActiveThread())
+        .catch(() => null)
+        .then((active) => {
+          if (disposed || observedSeq !== visibilitySeq) return
+          if (active?.id === createdId) {
+            syncVisibilityFromHook(input, { trackThread: true })
+          }
+        })
+    }))
+    extraHooks.push(context.events.on('thread.deleted', (input) => {
+      const deletedId = typeof input?.threadId === 'string' && input.threadId ? input.threadId : null
+      if (!deletedId || deletedId !== activeThreadId) return
+      activeThreadId = null
+      const seq = ++visibilitySeq
+      applyDotUiVisibility(false)
+      if (typeof context.chat?.getActiveThread !== 'function') return
+      void Promise.resolve()
+        .then(() => context.chat.getActiveThread())
+        .catch(() => null)
+        .then((active) => {
+          if (disposed || seq !== visibilitySeq) return
+          if (active?.id && active.id !== deletedId) {
+            activeThreadId = active.id
+            applyDotUiVisibility(isDotChatTarget(active))
+          }
+        })
+    }))
+    for (const evName of ['chat.message.willSend', 'chat.system.transform']) {
       extraHooks.push(context.events.on(evName, (input) => {
-        if (input?.threadId && input?.title) server.continuity?.rememberThreadTitle(input.threadId, input.title)
+        syncVisibilityFromHook(input, { requireActiveMatch: true })
       }))
     }
     // Optional native chat-box steering hook (activated automatically when Alma host supports `chat.steer`).
@@ -199,6 +287,15 @@ export async function activate(context) {
         if (res.ok && output && typeof output === 'object') output.handled = true
       }))
     } catch {}
+  }
+
+  const initSeq = ++visibilitySeq
+  const initialThread = typeof context.chat?.getActiveThread === 'function'
+    ? await context.chat.getActiveThread().catch(() => null)
+    : null
+  if (!disposed && initSeq === visibilitySeq) {
+    if (initialThread?.id) activeThreadId = initialThread.id
+    applyDotUiVisibility(Boolean(initialThread && isDotChatTarget(initialThread)))
   }
 
   const binding = bindChatPanel(panel, server.compat, {
@@ -237,7 +334,8 @@ export async function activate(context) {
           if (changed.has('quickFollowUpSeconds') || changed.has('quickFollowUpThreadId')) {
             const patch = {}
             if (changed.has('quickFollowUpSeconds')) {
-              patch.quickFollowUpSeconds = Number(await context.settings.get('quickFollowUpSeconds', 90))
+              const rawSec = await context.settings.get('quickFollowUpSeconds', 90)
+              patch.quickFollowUpSeconds = rawSec === '' || rawSec == null ? 90 : Number(rawSec)
             }
             if (changed.has('quickFollowUpThreadId')) {
               patch.quickFollowUpThreadId = await context.settings.get('quickFollowUpThreadId', '')
@@ -248,7 +346,6 @@ export async function activate(context) {
       })
     : null
 
-  let disposed = false
   return {
     server,
     provider,

@@ -1442,6 +1442,7 @@ export class OpenAICompatServer {
     return {
       request_id: entry.request_id,
       thread_id: entry.thread_id,
+      isStream: Boolean(entry.isStream),
       text: entry.text,
       history: entry.history,
       partsCount: entry.flow.parts.length,

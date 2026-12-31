@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -82,7 +82,7 @@
           "default": 1200,
           "minimum": 0,
           "maximum": 30000,
-          "description": "Delay before showing a live cancellable progress indicator in Alma desktop while waiting for Dot."
+          "description": "Legacy setting retained for compatibility (automatic floating progress popups are disabled in v0.4.2; live status is shown in SSE and Dot-only status bar)."
         },
         "detachedTtlMin": {
           "type": "number",
@@ -118,12 +118,12 @@
           "default": 90,
           "minimum": 0,
           "maximum": 105,
-          "description": "Hold window in seconds (0–105, default 90) for reusing the cloud Dot turn on consecutive plain-text follow-ups in quickFollowUpThreadId. Set to 0 or leave quickFollowUpThreadId empty to disable."
+          "description": "Hold window in seconds (0–105, default 90) for reusing the cloud Dot turn on consecutive plain-text follow-ups across normal Dot chats. Set to 0 to disable globally."
         },
         "quickFollowUpThreadId": {
           "type": "string",
           "default": "",
-          "description": "Opt-in Alma thread ID for the quick follow-up hold window. Empty disables the feature for all chats."
+          "description": "Optional Alma thread ID filter for the quick follow-up hold window. Leave empty (or set '*') to apply automatically to all normal Dot chats; enter a single valid thread ID to limit to that thread only."
         },
         "enabled": {
           "type": "boolean",

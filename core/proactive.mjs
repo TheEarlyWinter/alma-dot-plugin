@@ -1,7 +1,6 @@
 // Proactive user messaging (P1) & local high-risk action approval gate (P2).
 // - Proactive messaging routes naturally to Dot's dedicated DM, queues automatically on 409 busy,
-//   puts replies in context by default so the user can follow up seamlessly, and triggers native
-//   Alma toast + optional host-side alert/unread flags.
+//   and puts replies in context by default so the user can follow up seamlessly (zero automatic popups).
 // - Approval gate wraps local write/dispatch MCP tools with Alma's native showConfirmDialog
 //   when enabled (`approvalMode: 'dispatch' | 'all_write'`), keeping default `'off'` frictionless.
 
@@ -135,13 +134,9 @@ export class ProactiveMessenger {
     }
   }
 
-  notifyToast(text) {
-    if (typeof this.#ui?.showNotification !== 'function') return
-    const name = String(this.#getName() || '啥子龙')
-    try {
-      this.#ui.showNotification(`${name}：${compactPreview(text, 100)}`, { type: 'info', duration: 8000 })
-    } catch {}
-  }
+  // Automatic popup notifications are intentionally disabled so proactive messages
+  // appear cleanly inside the thread without interrupting other chats.
+  notifyToast() {}
 
   // Try direct loopback HTTP notify first when host-enhanced flags (`alert` / `naturalAssistant`)
   // are wanted; transparently falls back to alma_thread_notify CLI on unmodified hosts or tests.

@@ -639,8 +639,8 @@ test('v0.4.0 exposes all 24 MCP tools and serves read-only & proactive tools', a
   const { token } = await seedClient(server, { subscription: false })
   const health = await fetch(`${server.baseUrl}/health`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.1', toolCount: 24 })
-  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.1' })
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.2', toolCount: 24 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.2' })
 
   const { tools } = resultOf(await mcp(server, token, 'tools/list'))
   assert.equal(tools.length, 24)
@@ -1011,37 +1011,41 @@ test('subscription coverage distinguishes filters, ignores redundant expiries an
   assert.equal(subscriptionStatus([records[1]],now).label,'部分订阅')
 })
 
-test('subscription reminders coalesce, expire, reset after renewal and stop on dispose', async () => {
+test('subscription monitor updates status bar text/tooltip across expiry & renewal with zero automatic popups', async () => {
   const { monitorSubscriptions } = await import('../core/plugin.mjs')
   let now = 1000, end = now + 86400001
-  const notes = [], status = {}
+  let showCalls = 0
+  const notes = []
+  const status = { show() { showCalls++ }, hide() {} }
   const monitor = monitorSubscriptions({
     status, server:{port:123, mcp:{subscriptionWindows:async()=>[{expiresAt:end}]}},
     now:()=>now, ui:{showNotification:text=>notes.push(text)},logger:console,
   })
   try {
     await monitor.refresh()
-    assert.equal(notes.length,0)
+    assert.match(status.text, /在线/)
     now++
     await Promise.all([monitor.refresh(),monitor.refresh()])
     await monitor.refresh()
-    assert.equal(notes.length,1)
-    assert.match(notes[0],/聊天.*完工通知/)
+    assert.match(status.text, /订阅即将到期/)
+    assert.match(status.tooltip, /聊天.*完工通知/)
     now = end
     await monitor.refresh()
     await monitor.refresh()
-    assert.equal(notes.length,2)
-    assert.match(status.text,/已过期/)
+    assert.match(status.text, /已过期/)
     end = null
     await monitor.refresh()
-    assert.match(status.tooltip,/本地无期限/)
-    end = now+100
+    assert.match(status.tooltip, /本地无期限/)
+    end = now + 100
     await monitor.refresh()
-    assert.equal(notes.length,3)
+    assert.match(status.text, /订阅即将到期/)
     monitor.dispose()
+    const frozenText = status.text
     now = end
     await monitor.refresh()
-    assert.equal(notes.length,3)
+    assert.equal(status.text, frozenText)
+    assert.equal(notes.length, 0, 'monitorSubscriptions must emit zero automatic showNotification popups')
+    assert.equal(showCalls, 0, 'monitorSubscriptions must never call status.show() directly')
   } finally { monitor.dispose() }
 })
 

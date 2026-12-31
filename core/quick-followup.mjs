@@ -1,16 +1,16 @@
-// Quick follow-up bridge for one opted-in Alma thread.
+// Quick follow-up bridge for interactive Alma Dot threads.
 //
 // Each user turn in Alma gets its own local request_id and finishes its SSE
 // response immediately when dot_reply (or final dot_reply_chunk) lands, so
 // Alma never spins or locks the chat box. Only the MCP HTTP response of the
 // finished dot_reply stays open for up to `quickFollowUpSeconds` (default 90s
-// when opted into a valid thread; disabled by default when thread ID is empty).
+// in the Alma plugin; set to 0 to disable globally).
 //
-// If the user sends a truly adjacent plain-text follow-up in that same thread
-// while the hold is open and the sole official chat subscription + OAuth client
-// binding still matches, the bridge queues the text onto the cloud session's
-// real chat-session flow (queueSteer + incrementing steer_version) and wakes
-// the held MCP call with real checkVersion -> steering_required.
+// Scope semantics (`quickFollowUpThreadId`):
+// - "" (empty) or "*": applies to all normal interactive streaming Dot chats
+//   using independent per-thread hold sessions (up to MAX_CONCURRENT_HOLD_SESSIONS).
+// - Valid thread ID: optional single-thread filter.
+// - Non-empty invalid value: fail-closed (disabled) so typos never widen scope.
 //
 // Point-of-no-return safety:
 // - Before exposing the new message to the held MCP call, any ineligibility,
@@ -29,6 +29,7 @@ export const DEFAULT_QUICK_FOLLOWUP_SECONDS = 90
 export const MAX_QUICK_FOLLOWUP_SECONDS = 105
 export const DEFAULT_QUICK_FOLLOWUP_MAX_CHAIN = 8
 export const MAX_QUICK_FOLLOWUP_CHAIN = 12
+export const MAX_CONCURRENT_HOLD_SESSIONS = 4
 export const DEFAULT_PICKUP_TIMEOUT_MS = 60_000
 export const MAX_FOLLOWUP_TEXT_CHARS = 2000
 
@@ -60,17 +61,41 @@ export function normalizeQuickFollowUpConfig(input = {}) {
   const seconds = rawSeconds === undefined || rawSeconds === null || rawSeconds === ''
     ? DEFAULT_QUICK_FOLLOWUP_SECONDS
     : clampNumber(rawSeconds, 0, MAX_QUICK_FOLLOWUP_SECONDS, DEFAULT_QUICK_FOLLOWUP_SECONDS)
-  const rawThread = typeof input.quickFollowUpThreadId === 'string' ? input.quickFollowUpThreadId.trim() : ''
-  const threadId = rawThread && isNotifyThreadId(rawThread) ? rawThread : ''
+
+  let scope = 'all'
+  let threadId = ''
+  const rawThreadInput = input.quickFollowUpThreadId
+  if (rawThreadInput !== undefined && rawThreadInput !== null) {
+    if (typeof rawThreadInput !== 'string') {
+      scope = 'invalid'
+    } else {
+      const trimmed = rawThreadInput.trim()
+      if (trimmed === '' || trimmed === '*') {
+        scope = 'all'
+        threadId = trimmed
+      } else if (isNotifyThreadId(trimmed)) {
+        scope = 'thread'
+        threadId = trimmed
+      } else {
+        // Fail-closed: a typo or invalid non-empty thread ID never widens to all chats.
+        scope = 'invalid'
+        threadId = ''
+      }
+    }
+  }
+
   const maxChain = Math.trunc(clampNumber(input.quickFollowUpMaxChain, 1, MAX_QUICK_FOLLOWUP_CHAIN, DEFAULT_QUICK_FOLLOWUP_MAX_CHAIN))
+  const maxConcurrentSessions = Math.trunc(clampNumber(input.quickFollowUpMaxConcurrent, 1, 16, MAX_CONCURRENT_HOLD_SESSIONS))
   const pickupTimeoutMs = Math.trunc(clampNumber(input.quickFollowUpPickupTimeoutMs, 100, 600_000, DEFAULT_PICKUP_TIMEOUT_MS))
-  const enabled = seconds > 0 && Boolean(threadId)
+  const enabled = seconds > 0 && scope !== 'invalid'
   return {
     enabled,
+    scope,
     quickFollowUpSeconds: seconds,
     holdMs: Math.round(seconds * 1000),
     quickFollowUpThreadId: threadId,
     maxChain,
+    maxConcurrentSessions,
     pickupTimeoutMs,
   }
 }
@@ -147,10 +172,13 @@ function buildSteerGate(flow, extra = {}) {
 }
 
 export class QuickFollowUpBridge {
-  #session = null
+  #sessionsByThread = new Map()
+  #sessionsByCloud = new Map()
   #localToCloud = new Map()
   #closedClouds = new Map()
   #turnBindings = new Map()
+  #sessionSeq = 0
+  #rawThreadId = ''
   #disposed = false
 
   constructor({
@@ -164,6 +192,7 @@ export class QuickFollowUpBridge {
     this.verifySoleOfficialClient = verifySoleOfficialClient
     this.compat = compat
     this.telemetry = telemetry
+    this.#rawThreadId = Object.hasOwn(config, 'quickFollowUpThreadId') ? config.quickFollowUpThreadId : ''
     this.config = normalizeQuickFollowUpConfig(config)
   }
 
@@ -175,17 +204,37 @@ export class QuickFollowUpBridge {
     return { ...this.config }
   }
 
+  #isThreadAllowed(threadId, cfg = this.config) {
+    if (this.#disposed || !cfg.enabled || !threadId || !isNotifyThreadId(threadId)) return false
+    if (cfg.scope === 'all') return true
+    if (cfg.scope === 'thread') return threadId === cfg.quickFollowUpThreadId
+    return false
+  }
+
+  #isLiveSession(cur) {
+    return Boolean(
+      cur &&
+      this.#sessionsByCloud.get(cur.cloudId) === cur &&
+      this.#sessionsByThread.get(cur.threadId) === cur,
+    )
+  }
+
   setConfig(patch = {}) {
+    if (Object.hasOwn(patch, 'quickFollowUpThreadId')) {
+      this.#rawThreadId = patch.quickFollowUpThreadId
+    }
     const next = normalizeQuickFollowUpConfig({
       quickFollowUpSeconds: patch.quickFollowUpSeconds ?? this.config.quickFollowUpSeconds,
-      quickFollowUpThreadId: patch.quickFollowUpThreadId ?? this.config.quickFollowUpThreadId,
+      quickFollowUpThreadId: this.#rawThreadId,
       quickFollowUpMaxChain: patch.quickFollowUpMaxChain ?? this.config.maxChain,
+      quickFollowUpMaxConcurrent: patch.quickFollowUpMaxConcurrent ?? this.config.maxConcurrentSessions,
       quickFollowUpPickupTimeoutMs: patch.quickFollowUpPickupTimeoutMs ?? this.config.pickupTimeoutMs,
     })
     this.config = next
-    const cur = this.#session
-    if (cur && cur.waiting && !cur.activeLocalId && (!next.enabled || cur.threadId !== next.quickFollowUpThreadId)) {
-      this.#closeSession(cur, 'config_changed')
+    for (const cur of [...this.#sessionsByThread.values()]) {
+      if (cur.waiting && !cur.activeLocalId && !this.#isThreadAllowed(cur.threadId, next)) {
+        this.#closeSession(cur, 'config_changed')
+      }
     }
     return this.getConfig()
   }
@@ -195,13 +244,30 @@ export class QuickFollowUpBridge {
   }
 
   hasActiveCloudSession(cloudId) {
-    return Boolean(cloudId && this.#session && this.#session.cloudId === cloudId)
+    return Boolean(cloudId && this.#sessionsByCloud.has(cloudId))
   }
 
   hasLiveHoldWindow(threadId = null) {
-    const cur = this.#session
-    if (!cur || !cur.waiting || cur.waiting.settled) return false
-    return threadId ? cur.threadId === threadId : true
+    if (threadId) {
+      const cur = this.#sessionsByThread.get(threadId)
+      return Boolean(cur && cur.waiting && !cur.waiting.settled)
+    }
+    for (const cur of this.#sessionsByThread.values()) {
+      if (cur.waiting && !cur.waiting.settled) return true
+    }
+    return false
+  }
+
+  activeHoldCount() {
+    let count = 0
+    for (const cur of this.#sessionsByThread.values()) {
+      if (cur.waiting && !cur.waiting.settled) count++
+    }
+    return count
+  }
+
+  activeSessionCount() {
+    return this.#sessionsByThread.size
   }
 
   // Record which sole official subscription/client received Turn 1's webhook.
@@ -267,7 +333,7 @@ export class QuickFollowUpBridge {
   }
 
   #restorePickupWatchdogIfUnconfirmed(cur, localId) {
-    if (!cur || cur.pickupConfirmed || this.#session !== cur || cur.activeLocalId !== localId) return
+    if (!cur || cur.pickupConfirmed || !this.#isLiveSession(cur) || cur.activeLocalId !== localId) return
     const remaining = cur.pickupDeadlineAt != null
       ? Math.max(0, cur.pickupDeadlineAt - Date.now())
       : this.config.pickupTimeoutMs
@@ -275,7 +341,7 @@ export class QuickFollowUpBridge {
   }
 
   #onPickupTimeout(cur) {
-    if (this.#session !== cur || !cur.activeLocalId) return
+    if (!this.#isLiveSession(cur) || !cur.activeLocalId) return
     const localId = cur.activeLocalId
     const cloudId = cur.cloudId
     const version = cur.flow.steers.length
@@ -297,8 +363,12 @@ export class QuickFollowUpBridge {
       this.#localToCloud.delete(cur.activeLocalId)
       cur.activeLocalId = null
     }
-    if (this.#session === cur) {
-      this.#session = null
+    const removedCloud = this.#sessionsByCloud.get(cur.cloudId) === cur
+    if (removedCloud) this.#sessionsByCloud.delete(cur.cloudId)
+    if (this.#sessionsByThread.get(cur.threadId) === cur) {
+      this.#sessionsByThread.delete(cur.threadId)
+    }
+    if (removedCloud) {
       this.#rememberClosed(cur.cloudId, reason, cur.flow.steers.length)
     }
     this.compat.sessions?.changed?.()
@@ -318,7 +388,7 @@ export class QuickFollowUpBridge {
 
   #waitInHold(cur, { signal, calledVersion }) {
     return new Promise((resolve) => {
-      if (this.#disposed || this.#session !== cur || signal?.aborted) {
+      if (this.#disposed || !this.#isLiveSession(cur) || signal?.aborted) {
         this.#recordHold(cur.cloudId, signal?.aborted ? 'aborted' : 'disposed', 0, cur.chainDepth, cur.flow.steers.length)
         this.#closeSession(cur, signal?.aborted ? 'aborted' : 'disposed')
         resolve(null)
@@ -349,21 +419,25 @@ export class QuickFollowUpBridge {
     })
   }
 
-  // Intercept compat's publishEvent. Never disturbs other threads; never resends
+  // Intercept compat's publishEvent strictly for the matching thread's hold session.
+  // Other threads never interfere with this thread's hold window; never resends
   // a webhook after a message has been exposed via steering_required.
   async interceptPublishEvent(event, opts) {
-    const cur = this.#session
-    if (!cur || !cur.waiting || cur.waiting.settled || event?.kind !== 'chat') {
+    if (event?.kind !== 'chat' || !event.thread_id) {
       return this.publishEvent(event, opts)
     }
-    const targetThread = this.config.quickFollowUpThreadId
-    // Other threads MUST pass straight through without touching this DM's hold window.
-    if (!this.enabled || !event.thread_id || event.thread_id !== targetThread || event.thread_id !== cur.threadId) {
+    const cur = this.#sessionsByThread.get(event.thread_id)
+    if (!cur || !cur.waiting || cur.waiting.settled) {
+      return this.publishEvent(event, opts)
+    }
+    if (!this.#isThreadAllowed(event.thread_id)) {
+      this.#closeSession(cur, 'config_changed')
+      if (this.#disposed || !this.compat.isPending(event.request_id)) return []
       return this.publishEvent(event, opts)
     }
 
     const releaseAndFallback = (outcome, turnReason) => {
-      if (this.#session === cur && cur.waiting && !cur.waiting.settled) {
+      if (this.#isLiveSession(cur) && cur.waiting && !cur.waiting.settled) {
         this.#settleWaiting(cur, null, outcome)
         this.#closeSession(cur, outcome)
       }
@@ -372,7 +446,7 @@ export class QuickFollowUpBridge {
       return this.publishEvent(event, opts)
     }
 
-    // Ineligible messages on this same DM immediately close the hold window and use normal webhook.
+    // Ineligible messages on this same thread immediately close its hold window and use normal webhook.
     if (cur.activeLocalId || cur.chainDepth >= this.config.maxChain || cur.waiting.signal?.aborted) {
       return releaseAndFallback('bypass_ineligible', 'bypass_busy')
     }
@@ -389,7 +463,10 @@ export class QuickFollowUpBridge {
       return releaseAndFallback('bypass_ineligible', 'bypass_busy')
     }
     const nextMeta = this.compat.getPendingMeta(event.request_id)
-    if (!nextMeta || !isAdjacentConversationTurn(cur.lastTurn, nextMeta)) {
+    if (!nextMeta || nextMeta.isStream !== true) {
+      return releaseAndFallback('bypass_ineligible', 'bypass_ineligible')
+    }
+    if (!isAdjacentConversationTurn(cur.lastTurn, nextMeta)) {
       return releaseAndFallback('bypass_ineligible', 'bypass_non_adjacent')
     }
 
@@ -400,9 +477,9 @@ export class QuickFollowUpBridge {
     }
 
     // Re-check all mutable state after async verification (before committing to disk).
-    if (this.#disposed || this.#session !== cur || !cur.waiting || cur.waiting.settled ||
+    if (this.#disposed || !this.#isLiveSession(cur) || !cur.waiting || cur.waiting.settled ||
         cur.waiting.signal?.aborted || cur.activeLocalId ||
-        !this.enabled || this.config.quickFollowUpThreadId !== cur.threadId ||
+        !this.#isThreadAllowed(cur.threadId) ||
         this.compat.pendingCountForThread(cur.threadId) !== 1 || !this.compat.isPending(event.request_id)) {
       return releaseAndFallback('bypass_ineligible', 'bypass_race')
     }
@@ -415,8 +492,9 @@ export class QuickFollowUpBridge {
     }
 
     // Final synchronous check right before the point of no return.
-    if (this.#disposed || this.#session !== cur || !cur.waiting || cur.waiting.settled ||
-        cur.waiting.signal?.aborted || cur.activeLocalId || !this.compat.isPending(event.request_id)) {
+    if (this.#disposed || !this.#isLiveSession(cur) || !cur.waiting || cur.waiting.settled ||
+        cur.waiting.signal?.aborted || cur.activeLocalId ||
+        !this.#isThreadAllowed(cur.threadId) || !this.compat.isPending(event.request_id)) {
       await this.compat.revertSteerHandoff(event.request_id)
       return releaseAndFallback('bypass_ineligible', 'bypass_race')
     }
@@ -450,25 +528,44 @@ export class QuickFollowUpBridge {
     return [{ ok: true, via: 'steer_hold' }]
   }
 
-  // Called when any MCP tool runs on the server; refreshes pickup watchdog when
-  // the same client is actively using other tools (e.g. searching/reading) so
-  // slow tool chains don't falsely hit unconfirmed timeout before dot_reply.
-  // Calls explicitly targeting another request_id or another thread_id never
-  // extend this session's pickup watchdog.
+  // Called when any MCP tool runs on the server; refreshes pickup watchdog ONLY
+  // for the precisely matching unconfirmed session of `clientId`:
+  // - If `requestId` is given: only the session for that cloud request_id.
+  // - Else if `threadId` is given: only the session for that thread_id.
+  // - Else (unscoped read tool like alma_list_models): only when `clientId` has
+  //   EXACTLY ONE unconfirmed session awaiting pickup.
   noteClientToolActivity(clientId, toolName, requestId, threadId) {
-    const cur = this.#session
-    if (!cur || !cur.activeLocalId || cur.pickupConfirmed) return
-    if (!clientId || clientId !== cur.clientId) return
-    if (NON_ACTIVITY_TOOLS.has(toolName)) return
-    if (requestId && requestId !== cur.cloudId) return
-    if (threadId && threadId !== cur.threadId) return
-    this.#armPickupWatchdog(cur)
+    if (!clientId || NON_ACTIVITY_TOOLS.has(toolName)) return
+    const isUnconfirmedForClient = (cur) =>
+      Boolean(cur && cur.activeLocalId && !cur.pickupConfirmed && cur.clientId === clientId)
+
+    if (requestId) {
+      const cur = this.#sessionsByCloud.get(requestId)
+      if (isUnconfirmedForClient(cur) && (!threadId || cur.threadId === threadId)) {
+        this.#armPickupWatchdog(cur)
+      }
+      return
+    }
+    if (threadId) {
+      const cur = this.#sessionsByThread.get(threadId)
+      if (isUnconfirmedForClient(cur)) {
+        this.#armPickupWatchdog(cur)
+      }
+      return
+    }
+    let sole = null
+    for (const cur of this.#sessionsByCloud.values()) {
+      if (!isUnconfirmedForClient(cur)) continue
+      if (sole) return
+      sole = cur
+    }
+    if (sole) this.#armPickupWatchdog(sole)
   }
 
   noteLocalCancelled(localId, reason = 'cancelled') {
-    const cur = this.#session
+    const cloudId = localId ? this.#localToCloud.get(localId) : null
+    const cur = cloudId ? this.#sessionsByCloud.get(cloudId) : null
     if (!cur || cur.activeLocalId !== localId) return
-    const cloudId = cur.cloudId
     const chainDepth = cur.chainDepth
     const version = cur.flow.steers.length
     const closeReason = reason === 'timeout' ? 'unconfirmed_timeout' : 'cancelled'
@@ -477,8 +574,10 @@ export class QuickFollowUpBridge {
   }
 
   overlaySessionStatus(item) {
-    const cur = this.#session
-    if (!cur || !item || item.request_id !== cur.activeLocalId) return item
+    if (!item?.request_id) return item
+    const cloudId = this.#localToCloud.get(item.request_id)
+    const cur = cloudId ? this.#sessionsByCloud.get(cloudId) : null
+    if (!cur || item.request_id !== cur.activeLocalId) return item
     return {
       ...item,
       steer_version: cur.flow.steers.length,
@@ -487,8 +586,10 @@ export class QuickFollowUpBridge {
   }
 
   async handleLocalControl(msg) {
-    const cur = this.#session
-    if (!cur || !msg || msg.request_id !== cur.activeLocalId) return null
+    if (!msg?.request_id) return null
+    const cloudId = this.#localToCloud.get(msg.request_id)
+    const cur = cloudId ? this.#sessionsByCloud.get(cloudId) : null
+    if (!cur || msg.request_id !== cur.activeLocalId) return null
     if (!msg.thread_id || msg.thread_id !== cur.threadId) return { ok: false, reason: 'target_unavailable' }
     if (msg.action === 'cancel') {
       const res = await this.compat.cancel(msg.request_id)
@@ -502,9 +603,11 @@ export class QuickFollowUpBridge {
     return queued
   }
 
-  async #preVerifyTurn1(cloudId, threadId, clientId, signal) {
-    if (!this.enabled || !threadId || threadId !== this.config.quickFollowUpThreadId) return null
-    if (signal?.aborted || this.#session || !clientId) return null
+  async #preVerifyTurn1(cloudId, preMeta, clientId, signal) {
+    const threadId = preMeta?.thread_id
+    if (!this.#isThreadAllowed(threadId)) return null
+    if (preMeta?.isStream !== true) return null
+    if (signal?.aborted || this.#sessionsByThread.has(threadId) || this.#sessionsByCloud.has(cloudId) || !clientId) return null
     const expectedBinding = this.#turnBindings.get(cloudId)
     if (!expectedBinding?.clientId || !expectedBinding?.subscriptionId) return null
     if (expectedBinding.clientId !== clientId) return null
@@ -514,7 +617,7 @@ export class QuickFollowUpBridge {
   }
 
   #openHoldIfEligible({ cloudId, threadId, clientId, signal, flowSnapshot, lastTurn, calledVersion, existingSession = null, verified = null }) {
-    if (!this.enabled || !threadId || threadId !== this.config.quickFollowUpThreadId) {
+    if (!this.#isThreadAllowed(threadId)) {
       if (existingSession) this.#closeSession(existingSession, 'config_changed')
       return null
     }
@@ -528,7 +631,7 @@ export class QuickFollowUpBridge {
     }
 
     if (existingSession) {
-      if (this.#session !== existingSession) return null
+      if (!this.#isLiveSession(existingSession)) return null
       if (existingSession.chainDepth >= this.config.maxChain) {
         this.#closeSession(existingSession, 'max_chain')
         return null
@@ -537,7 +640,24 @@ export class QuickFollowUpBridge {
       return this.#waitInHold(existingSession, { signal, calledVersion })
     }
 
-    if (this.#session || !verified?.ok || verified.clientId !== clientId) return null
+    if (this.#sessionsByThread.has(threadId) || this.#sessionsByCloud.has(cloudId)) return null
+    if (!verified?.ok || verified.clientId !== clientId) return null
+
+    // Enforce bounded concurrent hold sessions: evict ONLY the earliest idle hold;
+    // NEVER evict an active session waiting for a cloud follow-up reply.
+    if (this.#sessionsByThread.size >= this.config.maxConcurrentSessions) {
+      let oldestIdle = null
+      for (const candidate of this.#sessionsByThread.values()) {
+        if (candidate.waiting && !candidate.waiting.settled && !candidate.activeLocalId) {
+          if (!oldestIdle || candidate.createdSeq < oldestIdle.createdSeq) {
+            oldestIdle = candidate
+          }
+        }
+      }
+      if (!oldestIdle) return null
+      this.#closeSession(oldestIdle, 'capacity_evicted')
+    }
+
     const initFlow = session({
       phase: 'running',
       steers: Array.isArray(flowSnapshot?.steers) ? flowSnapshot.steers.slice() : [],
@@ -548,6 +668,7 @@ export class QuickFollowUpBridge {
       threadId,
       clientId,
       subscriptionId: verified.subscriptionId,
+      createdSeq: ++this.#sessionSeq,
       flow: initFlow,
       chainDepth: 0,
       lastTurn,
@@ -555,10 +676,12 @@ export class QuickFollowUpBridge {
       activeLocalMeta: null,
       pickupConfirmed: false,
       pickupTimer: null,
+      pickupDeadlineAt: null,
       handedOffAt: null,
       waiting: null,
     }
-    this.#session = cur
+    this.#sessionsByThread.set(threadId, cur)
+    this.#sessionsByCloud.set(cloudId, cur)
     return this.#waitInHold(cur, { signal, calledVersion })
   }
 
@@ -569,7 +692,7 @@ export class QuickFollowUpBridge {
     if (closed.reason === 'unconfirmed_timeout') return { ok: false, reason: 'request_not_pending', request_id: requestId }
     const sameClosedVersion = (steerVersion === undefined && closed.closedVersion === 0) ||
       steerVersion === closed.closedVersion
-    if (sameClosedVersion && ['expired', 'aborted', 'duplicate_retry', 'max_chain', 'bypass_ineligible', 'config_changed'].includes(closed.reason)) {
+    if (sameClosedVersion && ['expired', 'aborted', 'duplicate_retry', 'max_chain', 'bypass_ineligible', 'config_changed', 'capacity_evicted'].includes(closed.reason)) {
       return { ok: true, request_id: requestId, duplicate: true }
     }
     if (steerVersion !== undefined && steerVersion !== closed.closedVersion) {
@@ -583,8 +706,8 @@ export class QuickFollowUpBridge {
       return { ok: false, reason: 'request_not_pending' }
     }
 
-    const cur = this.#session
-    if (cur && cur.cloudId === request_id) {
+    const cur = this.#sessionsByCloud.get(request_id)
+    if (cur) {
       if (!clientId || clientId !== cur.clientId) {
         this.#recordTurn(request_id, 'client_rejected', { chainDepth: cur.chainDepth, steerVersion: cur.flow.steers.length })
         return { ok: false, reason: 'unavailable' }
@@ -674,7 +797,7 @@ export class QuickFollowUpBridge {
     // Pre-verify subscription binding before writing SSE so the hold window is
     // armed synchronously with zero async gap the moment Turn 1's SSE finishes.
     const preMeta = this.compat.getPendingMeta(request_id)
-    const verified = preMeta ? await this.#preVerifyTurn1(request_id, preMeta.thread_id, clientId, signal) : null
+    const verified = preMeta ? await this.#preVerifyTurn1(request_id, preMeta, clientId, signal) : null
     const result = await this.compat.reply(request_id, text, { steer_version })
     if (!result?.ok || result.duplicate || result.detached) {
       return result
@@ -707,8 +830,8 @@ export class QuickFollowUpBridge {
       return { ok: false, reason: 'request_not_pending' }
     }
 
-    const cur = this.#session
-    if (cur && cur.cloudId === request_id) {
+    const cur = this.#sessionsByCloud.get(request_id)
+    if (cur) {
       if (!clientId || clientId !== cur.clientId) {
         this.#recordTurn(request_id, 'client_rejected', { chainDepth: cur.chainDepth, steerVersion: cur.flow.steers.length })
         return { ok: false, reason: 'unavailable' }
@@ -800,7 +923,7 @@ export class QuickFollowUpBridge {
     }
 
     const preMeta = args?.mode === 'final' ? this.compat.getPendingMeta(request_id) : null
-    const verified = preMeta ? await this.#preVerifyTurn1(request_id, preMeta.thread_id, clientId, signal) : null
+    const verified = preMeta ? await this.#preVerifyTurn1(request_id, preMeta, clientId, signal) : null
     const res = await this.compat.chunk(args)
     if (args?.mode === 'final' && res?.ok && !res.duplicate && !res.detached && preMeta && res.thread_id && verified) {
       const steerGate = await this.#openHoldIfEligible({
@@ -826,8 +949,8 @@ export class QuickFollowUpBridge {
     if (this.isManagedLocalId(request_id)) {
       return { ok: false, reason: 'request_not_pending' }
     }
-    const cur = this.#session
-    if (cur && cur.cloudId === request_id) {
+    const cur = this.#sessionsByCloud.get(request_id)
+    if (cur) {
       if (!clientId || clientId !== cur.clientId) {
         this.#recordTurn(request_id, 'client_rejected', { chainDepth: cur.chainDepth, steerVersion: cur.flow.steers.length })
         return { ok: false, reason: 'unavailable' }
@@ -860,8 +983,8 @@ export class QuickFollowUpBridge {
     if (this.isManagedLocalId(request_id)) {
       return { ok: false, reason: 'request_not_pending' }
     }
-    const cur = this.#session
-    if (cur && cur.cloudId === request_id) {
+    const cur = this.#sessionsByCloud.get(request_id)
+    if (cur) {
       if (!clientId || clientId !== cur.clientId) {
         return { ok: false, reason: 'unavailable' }
       }
@@ -880,9 +1003,11 @@ export class QuickFollowUpBridge {
 
   dispose() {
     this.#disposed = true
-    if (this.#session) {
-      this.#closeSession(this.#session, 'disposed')
+    for (const cur of [...this.#sessionsByCloud.values()]) {
+      this.#closeSession(cur, 'disposed')
     }
+    this.#sessionsByThread.clear()
+    this.#sessionsByCloud.clear()
     this.#localToCloud.clear()
   }
 }

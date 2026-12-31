@@ -6,6 +6,7 @@ import path from 'node:path'
 import { bindOrigins } from '../core/origin.mjs'
 import { cleanAlmaTurns } from '../core/chat-history.mjs'
 import { createDotServer } from '../core/server.mjs'
+import { activate, isDotChatTarget } from '../core/plugin.mjs'
 import { hashToken } from '../core/mcp-oauth.mjs'
 
 const SECRET = 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY='
@@ -79,26 +80,24 @@ test('v0.4.0 P0: origin ticket survives multi-step steerFold continuations and r
   assert.equal(cleaned[0].content, '任务搞定了，PR 已准备好。')
 })
 
-test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via withProgress, status, and SSE without extra cloud RTT', async (t) => {
+test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via status and SSE with zero automatic popups', async (t) => {
   const dir = await makeTempDir()
   const events = []
-  const progressReports = []
-  let progressClosed = false
+  let withProgressCalls = 0
+  const notifications = []
   const statusUpdates = []
   const ui = {
-    async withProgress(opts, task) {
-      progressReports.push({ type: 'start', title: opts.title, cancellable: opts.cancellable })
-      await task({ report: (v) => progressReports.push({ type: 'report', message: v.message }) }, { isCancellationRequested: false })
-      progressClosed = true
+    async withProgress() {
+      withProgressCalls++
     },
-    showNotification() {},
+    showNotification(msg) { notifications.push(msg) },
   }
   const server = await createDotServer({
     port: 0,
     statePath: path.join(dir, 'state.json'),
     baseUrl: 'https://dot.example.com',
     watch: false,
-    progressToastDelayMs: 5000,
+    progressToastDelayMs: 0,
     webhookTransport: async ({ body }) => { events.push(JSON.parse(body)); return { ok: true, status: 204, body: '' } },
     runner: async (args) => args[0] === 'threads' ? { stdout: '[]', code: 0 } : { stdout: '', code: 0 },
     onActivityStatusChange: (summary) => statusUpdates.push(summary?.label || null),
@@ -116,12 +115,13 @@ test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via withP
   const ev = await waitFor(() => events.find((e) => e.data?.kind === 'chat'))
   const reqId = ev.data.request_id
 
-  // Dot invokes a read-only local MCP tool WITHOUT calling dot_progress -> activity tracker auto-surfaces it!
+  // Dot invokes a read-only local MCP tool AND sends needs_input progress: status & SSE update, ZERO popups!
   await callMcpTool(server, token, 'alma_list_threads', {})
-  await waitFor(() => progressReports.some((r) => r.message?.includes('正在翻看本地对话列表')))
-  assert.ok(statusUpdates.includes('正在翻看本地对话列表…'))
+  await waitFor(() => statusUpdates.includes('正在翻看本地对话列表…'))
+  await callMcpTool(server, token, 'dot_progress', { request_id: reqId, text: '需要确认分支名', phase: 'needs_input' })
+  assert.ok(statusUpdates.some((s) => s && s.includes('等你补充：需要确认分支名')))
 
-  // Stream a long (>80 chars) answer via dot_reply to verify smooth micro-streaming & automatic toast cleanup.
+  // Stream a long (>80 chars) answer via dot_reply to verify smooth micro-streaming & zero popups.
   const longReply = '第一段结论：所有检查都已通过。'.repeat(6)
   await callMcpTool(server, token, 'dot_reply', { request_id: reqId, text: longReply })
   const sse = await (await resPromise).text()
@@ -132,7 +132,8 @@ test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via withP
   assert.ok(contentChunks.length >= 2, 'long answer should smoothly stream across multiple SSE chunks')
   assert.equal(contentChunks.join(''), longReply)
   assert.match(sse, /"alma_status":"正在翻看本地对话列表…"/, 'SSE should carry host-ready alma_status delta')
-  await waitFor(() => progressClosed)
+  assert.equal(withProgressCalls, 0, 'ActivityTracker must NEVER invoke context.ui.withProgress')
+  assert.equal(notifications.length, 0, 'needs_input / progress must NEVER trigger showNotification popups')
 })
 
 test('v0.4.0 P0: detached zombie TTL prunes stale unanswered requests while keeping fresh ones and deliveries', async (t) => {
@@ -275,7 +276,7 @@ test('v0.4.0 P1/P2: dot_message_user queues on 409 busy and flushes automaticall
   assert.equal(server.proactive.queuedCount(), 1)
   server.proactive.onThreadIdle('thread_dot_dm_01')
   await waitFor(() => server.proactive.queuedCount() === 0)
-  assert.ok(toasts.some((m) => m.includes('重构任务跑完啦')))
+  assert.equal(toasts.length, 0, 'ProactiveMessenger must emit zero automatic showNotification popups')
   // Recorded into continuity ring buffer as proactive assistant message!
   const exchanges = await server.store.read((s) => s.recentExchanges || [])
   assert.ok(exchanges.some((x) => x.kind === 'proactive' && x.assistant.includes('重构任务跑完啦')))
@@ -290,4 +291,210 @@ test('v0.4.0 P1/P2: dot_message_user queues on 409 busy and flushes automaticall
   const okDispatch = await callMcpTool(server, token, 'alma_herdr_dispatch', { agent: 'codex', cwd: '/tmp', task: 'run tests' })
   assert.equal(okDispatch.pane, 'hc:t999')
   assert.equal(confirms.length, 2)
+})
+
+
+test('v0.4.2 UI visibility: isDotChatTarget matches only ChatGPT Dot provider/model', () => {
+  assert.equal(isDotChatTarget({ providerId: 'chatgpt-dot' }), true)
+  assert.equal(isDotChatTarget({ providerId: 'plugin:alma-dot-plugin:chatgpt-dot' }), true)
+  assert.equal(isDotChatTarget({ model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' }), true)
+  assert.equal(isDotChatTarget({ model: 'plugin:alma-dot-plugin:chatgpt-dot:custom' }), true)
+  assert.equal(isDotChatTarget({ model: 'deepseek:deepseek-chat', providerId: 'deepseek' }), false)
+  assert.equal(isDotChatTarget({ model: 'gpt-4o', providerId: 'openai' }), false)
+  assert.equal(isDotChatTarget({ model: 'dot' }), false)
+  assert.equal(isDotChatTarget({}), false)
+  assert.equal(isDotChatTarget(null), false)
+})
+
+test('v0.4.2 UI visibility & 0 popups: status bar and toolbar button show ONLY in Dot chats, handle model switches, background updates, and async getThread races', async (t) => {
+  const dir = await makeTempDir()
+  const prevStatePath = process.env.ALMA_DOT_STATE_PATH
+  process.env.ALMA_DOT_STATE_PATH = path.join(dir, 'state.json')
+  t.after(async () => {
+    if (prevStatePath === undefined) delete process.env.ALMA_DOT_STATE_PATH
+    else process.env.ALMA_DOT_STATE_PATH = prevStatePath
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  function createHarness({ activeThread = null, getActiveThreadImpl = null, getThreadImpl = async () => null } = {}) {
+    const eventListeners = new Map()
+    const notifications = []
+    let withProgressCalls = 0
+    let currentActive = activeThread
+    const status = {
+      visible: false,
+      showCalls: 0,
+      hideCalls: 0,
+      text: '',
+      tooltip: '',
+      show() { this.visible = true; this.showCalls++ },
+      hide() { this.visible = false; this.hideCalls++ },
+      dispose() {},
+    }
+    // Mirror real Alma host where createToolbarButton starts visible: true!
+    const toolbar = {
+      visible: true,
+      showCalls: 0,
+      hideCalls: 0,
+      show() { this.visible = true; this.showCalls++ },
+      hide() { this.visible = false; this.hideCalls++ },
+      dispose() {},
+    }
+    const context = {
+      id: 'alma-dot-plugin',
+      logger: { info() {}, warn() {}, error() {} },
+      settings: {
+        get: async (k, d) => ({ enabled: true, port: 0, baseUrl: 'https://dot.example.com', quickFollowUpSeconds: 0 })[k] ?? d,
+      },
+      providers: { register: () => ({ dispose() {} }) },
+      commands: { register: () => ({ dispose() {} }) },
+      events: {
+        on(name, fn) {
+          if (!eventListeners.has(name)) eventListeners.set(name, new Set())
+          eventListeners.get(name).add(fn)
+          return { dispose: () => eventListeners.get(name)?.delete(fn) }
+        },
+      },
+      chat: {
+        getActiveThread: async () => (getActiveThreadImpl ? getActiveThreadImpl() : currentActive),
+        getThread: (id) => getThreadImpl(id),
+      },
+      ui: {
+        createStatusBarItem: () => status,
+        createToolbarButton: () => toolbar,
+        createPanel: () => ({ show() {}, toggle() {}, postMessage() {}, onMessage: () => ({ dispose() {} }), dispose() {} }),
+        showNotification: (msg) => notifications.push(msg),
+        withProgress: async () => { withProgressCalls++ },
+      },
+    }
+    const emit = (name, input, output = {}) => {
+      for (const fn of eventListeners.get(name) || []) fn(input, output)
+    }
+    return {
+      context,
+      status,
+      toolbar,
+      notifications,
+      getWithProgressCalls: () => withProgressCalls,
+      setActiveThread: (t) => { currentActive = t },
+      emit,
+    }
+  }
+
+  // Case A: Startup on a non-Dot (deepseek) thread keeps BOTH status bar and toolbar button hidden from the start.
+  let resolveSlowDot = null
+  const slowDotPromise = new Promise((r) => { resolveSlowDot = r })
+  const harness = createHarness({
+    activeThread: { id: 'thread_deepseek_1', title: 'DeepSeek Chat', model: 'deepseek:deepseek-chat' },
+    getThreadImpl: async (id) => {
+      if (id === 'thread_slow_dot') return slowDotPromise
+      if (id === 'thread_dot_lookup') return { id, title: 'Dot Lookup', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' }
+      return null
+    },
+  })
+  const handle = await activate(harness.context)
+  t.after(async () => { await handle.dispose().catch(() => {}) })
+
+  assert.equal(harness.status.visible, false, 'status bar must stay hidden on non-Dot startup')
+  assert.equal(harness.toolbar.visible, false, 'toolbar button (default visible:true in host) must be explicitly hidden on non-Dot startup')
+  assert.equal(harness.status.showCalls, 0, 'status.show() must never be called on non-Dot startup')
+  assert.equal(harness.toolbar.showCalls, 0, 'toolbarBtn.show() must never be called on non-Dot startup')
+
+  // Case B: While on a non-Dot thread, ActivityTracker updates MUST NOT re-show status bar or trigger popups!
+  handle.server.activity.start('req_bg_1', { threadId: 'thread_dot_dm' })
+  handle.server.activity.update('req_bg_1', '正在翻看本地对话列表…', { explicit: true })
+  assert.equal(harness.status.visible, false, 'ActivityTracker update must never call status.show() on non-Dot chat')
+  assert.equal(harness.toolbar.visible, false)
+  assert.equal(harness.status.showCalls, 0)
+  assert.equal(harness.getWithProgressCalls(), 0)
+  assert.equal(harness.notifications.length, 0)
+  handle.server.activity.finish('req_bg_1')
+
+  // Case C: Switching to Dot via thread.activated shows both; switching back to deepseek hides both.
+  harness.emit('thread.activated', { threadId: 'thread_dot_1', title: 'Dot DM', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  assert.equal(harness.status.visible, true)
+  assert.equal(harness.toolbar.visible, true)
+
+  harness.emit('thread.activated', { threadId: 'thread_deepseek_1', title: 'DeepSeek Chat', model: 'deepseek:deepseek-chat' })
+  assert.equal(harness.status.visible, false)
+  assert.equal(harness.toolbar.visible, false)
+
+  // Case D: Same-thread model switch via chat.message.willSend & chat.system.transform updates visibility;
+  // background messages on OTHER threads do NOT hijack current thread visibility!
+  harness.emit('chat.message.willSend', { threadId: 'thread_bg_other', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot', providerId: 'chatgpt-dot' })
+  assert.equal(harness.status.visible, false, 'background Dot turn on another thread must not show chrome in active deepseek thread')
+  assert.equal(harness.toolbar.visible, false)
+
+  harness.emit('chat.message.willSend', { threadId: 'thread_deepseek_1', model: 'dot', providerId: 'plugin:alma-dot-plugin:chatgpt-dot' })
+  assert.equal(harness.status.visible, true, 'switching current thread model to Dot via willSend must show chrome')
+  assert.equal(harness.toolbar.visible, true)
+
+  harness.emit('chat.system.transform', { threadId: 'thread_deepseek_1', model: 'deepseek-reasoner', providerId: 'deepseek' })
+  assert.equal(harness.status.visible, false, 'switching current thread model back to deepseek must hide chrome')
+  assert.equal(harness.toolbar.visible, false)
+
+  // Case E: thread.activated without model/providerId resolves via getThread(id) with async race protection!
+  // 1. Unknown thread -> conservatively hidden.
+  harness.emit('thread.activated', { threadId: 'thread_dot_1', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  assert.equal(harness.status.visible, true)
+  harness.emit('thread.activated', { threadId: 'thread_missing_unknown' })
+  await waitFor(() => harness.status.visible === false)
+  assert.equal(harness.toolbar.visible, false)
+
+  // 2. Lookup finds Dot thread -> shows both.
+  harness.emit('thread.activated', { threadId: 'thread_dot_lookup' })
+  await waitFor(() => harness.status.visible === true)
+  assert.equal(harness.toolbar.visible, true)
+
+  // 3. Slow getThread returning Dot MUST NOT overwrite a subsequent switch to deepseek!
+  harness.emit('thread.activated', { threadId: 'thread_slow_dot' })
+  harness.emit('thread.activated', { threadId: 'thread_deepseek_2', model: 'deepseek:deepseek-chat' })
+  assert.equal(harness.status.visible, false)
+  assert.equal(harness.toolbar.visible, false)
+  resolveSlowDot({ id: 'thread_slow_dot', title: 'Slow Dot', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(harness.status.visible, false, 'stale async getThread response must not re-show Dot chrome after switching away')
+  assert.equal(harness.toolbar.visible, false)
+
+  // Case F: Background thread.created must NOT flash Dot chrome on a non-Dot window;
+  // thread.deleted on the active Dot thread hides chrome (and syncs if host switches active thread);
+  // chat.message.willSend while activeThreadId is null never flashes Dot chrome.
+  harness.setActiveThread({ id: 'thread_deepseek_2', title: 'DeepSeek 2', model: 'deepseek:deepseek-chat' })
+  harness.emit('thread.created', { threadId: 'thread_bg_temp_dot', title: 'Temp API Dot', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(harness.status.visible, false, 'background thread.created for Dot must not show chrome while viewing deepseek')
+  assert.equal(harness.toolbar.visible, false)
+
+  // Foreground thread.created (where host active thread IS the newly created Dot thread) shows chrome.
+  harness.setActiveThread({ id: 'thread_fg_new_dot', title: 'New Dot UI', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  harness.emit('thread.created', { threadId: 'thread_fg_new_dot', title: 'New Dot UI', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  await waitFor(() => harness.status.visible === true)
+  assert.equal(harness.toolbar.visible, true)
+
+  // Deleting a DIFFERENT thread does not hide active Dot chrome.
+  harness.emit('thread.deleted', { threadId: 'thread_bg_temp_dot' })
+  assert.equal(harness.status.visible, true)
+  assert.equal(harness.toolbar.visible, true)
+
+  // Deleting the ACTIVE Dot thread hides chrome immediately (and stays hidden when host has no active Dot thread).
+  harness.setActiveThread(null)
+  harness.emit('thread.deleted', { threadId: 'thread_fg_new_dot' })
+  assert.equal(harness.status.visible, false, 'deleting active Dot thread must immediately hide status bar')
+  assert.equal(harness.toolbar.visible, false, 'deleting active Dot thread must immediately hide toolbar button')
+
+  // With activeThreadId === null, a background chat.message.willSend must NOT show Dot chrome!
+  harness.emit('chat.message.willSend', { threadId: 'thread_cron_dot', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot', providerId: 'chatgpt-dot' })
+  assert.equal(harness.status.visible, false, 'chat.message.willSend with activeThreadId=null must not show Dot chrome')
+  assert.equal(harness.toolbar.visible, false)
+
+  // Case G: Startup directly on a Dot thread shows BOTH status bar and toolbar button.
+  const dotStartup = createHarness({
+    activeThread: { id: 'thread_dot_home', title: 'Dot Home', model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' },
+  })
+  const handle2 = await activate(dotStartup.context)
+  t.after(async () => { await handle2.dispose().catch(() => {}) })
+  assert.equal(dotStartup.status.visible, true)
+  assert.equal(dotStartup.toolbar.visible, true)
+  assert.equal(dotStartup.notifications.length, 0)
+  assert.equal(dotStartup.getWithProgressCalls(), 0)
 })

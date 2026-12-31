@@ -9,6 +9,7 @@ import { createDotServer } from '../core/server.mjs'
 import { activate } from '../core/plugin.mjs'
 import { hashToken } from '../core/mcp-oauth.mjs'
 import {
+  MAX_CONCURRENT_HOLD_SESSIONS,
   normalizeQuickFollowUpConfig,
   stripRepeatedReplyPrefix,
   isOfficialChatSubscription,
@@ -158,6 +159,22 @@ async function sendSseChat(server, messages, threadId = TARGET_DM) {
   return { requestId, content, stops, dones, raw }
 }
 
+async function sendJsonChat(server, messages, threadId = TARGET_DM) {
+  const res = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${server.localApiKey}`,
+      'content-type': 'application/json',
+      ...(threadId ? { 'x-alma-thread-id': threadId } : {}),
+    },
+    body: JSON.stringify({ model: 'dot', stream: false, messages }),
+  })
+  assert.equal(res.status, 200)
+  const requestId = res.headers.get('x-alma-request-id')
+  const body = await res.json()
+  return { requestId, content: body.choices?.[0]?.message?.content || '', body }
+}
+
 async function waitFor(predicate, timeoutMs = 4000) {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
@@ -168,18 +185,36 @@ async function waitFor(predicate, timeoutMs = 4000) {
   throw new Error('waitFor timeout')
 }
 
-test('pure helpers: config defaults (90s, off when thread empty), safe prefix stripping, official sub, and adjacency', () => {
+test('pure helpers: v0.4.2 config defaults (90s all chats, fail-closed invalid ID), safe prefix stripping, official sub, and adjacency', () => {
   const def = normalizeQuickFollowUpConfig({})
   assert.equal(def.quickFollowUpSeconds, 90)
   assert.equal(def.quickFollowUpThreadId, '')
-  assert.equal(def.enabled, false)
+  assert.equal(def.scope, 'all')
+  assert.equal(def.enabled, true)
+  assert.equal(def.maxConcurrentSessions, MAX_CONCURRENT_HOLD_SESSIONS)
+
+  const wildcard = normalizeQuickFollowUpConfig({ quickFollowUpThreadId: ' * ' })
+  assert.equal(wildcard.scope, 'all')
+  assert.equal(wildcard.quickFollowUpThreadId, '*')
+  assert.equal(wildcard.enabled, true)
 
   const clamped = normalizeQuickFollowUpConfig({ quickFollowUpSeconds: 999, quickFollowUpThreadId: TARGET_DM })
   assert.equal(clamped.quickFollowUpSeconds, 105)
+  assert.equal(clamped.scope, 'thread')
+  assert.equal(clamped.quickFollowUpThreadId, TARGET_DM)
   assert.equal(clamped.enabled, true)
 
-  const zero = normalizeQuickFollowUpConfig({ quickFollowUpSeconds: 0, quickFollowUpThreadId: TARGET_DM })
+  const zero = normalizeQuickFollowUpConfig({ quickFollowUpSeconds: 0, quickFollowUpThreadId: '' })
+  assert.equal(zero.scope, 'all')
   assert.equal(zero.enabled, false)
+
+  // Fail-closed: non-empty invalid thread ID must NEVER widen to all chats.
+  for (const bad of ['bad id!!', 'ab', '-leading-dash', 12345]) {
+    const inv = normalizeQuickFollowUpConfig({ quickFollowUpSeconds: 90, quickFollowUpThreadId: bad })
+    assert.equal(inv.scope, 'invalid')
+    assert.equal(inv.enabled, false)
+    assert.equal(inv.quickFollowUpThreadId, '')
+  }
 
   // Prefix stripping must NEVER corrupt legitimate shared prefixes like "好" -> "好的".
   assert.equal(stripRepeatedReplyPrefix('好', '好的'), '好的')
@@ -314,7 +349,7 @@ test('real HTTP/MCP SSE: 3 consecutive turns over 1 webhook, instant Turn 1 SSE 
   assert.ok(telemetry.some((e) => e.stage === 'quick_followup_turn' && e.relay_outcome === 'replied'))
 })
 
-test('isolation: default OFF when thread empty; other DM never interrupts active target DM hold window', async (t) => {
+test('isolation: 0 disables globally, invalid thread ID fails closed, and single-thread filter isolates other DMs', async (t) => {
   const dir = await makeTempDir()
   const webhooks = []
   const server = await createDotServer({
@@ -325,29 +360,47 @@ test('isolation: default OFF when thread empty; other DM never interrupts active
     smoothStream: false,
     instantAck: false,
     crossThreadContinuity: false,
-    quickFollowUpSeconds: 90,
-    quickFollowUpThreadId: '', // default empty -> disabled
+    // createDotServer defaults quickFollowUpSeconds to 0 so standalone server callers do not hold unexpectedly.
     webhookTransport: async ({ body }) => { webhooks.push(JSON.parse(body)); return { ok: true, status: 200, body: '' } },
   })
   await server.listen()
   registerCleanup(t, dir, server)
   const { token } = await seedOfficialAuth(server)
 
-  // Disabled by default: dot_reply returns immediately without holding 90s.
-  const s0 = sendSseChat(server, [{ role: 'user', content: '默认关闭' }], TARGET_DM)
+  assert.equal(server.getQuickFollowUpConfig().quickFollowUpSeconds, 0)
+  assert.equal(server.getQuickFollowUpConfig().enabled, false)
+
+  // Disabled when quickFollowUpSeconds === 0: dot_reply returns immediately without holding.
+  const s0 = sendSseChat(server, [{ role: 'user', content: '全局关闭' }], TARGET_DM)
   const e0 = await waitFor(() => webhooks[0])
   const t0 = Date.now()
   const r0 = await callMcpHttp(server, token, 'dot_reply', { request_id: e0.data.request_id, text: '立即返回' })
   assert.equal(r0.ok, true)
-  assert.ok(Date.now() - t0 < 1500, 'must not hold when quickFollowUpThreadId is empty')
+  assert.ok(Date.now() - t0 < 1500, 'must not hold when quickFollowUpSeconds is 0')
   assert.equal((await s0).content, '立即返回')
 
-  // Enable live for TARGET_DM with short test hold.
+  // Invalid non-empty thread ID fails closed AND stays closed even if seconds are patched later.
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 90, quickFollowUpThreadId: 'bad thread id!!' })
+  assert.equal(server.getQuickFollowUpConfig().scope, 'invalid')
+  assert.equal(server.getQuickFollowUpConfig().enabled, false)
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 60 })
+  assert.equal(server.getQuickFollowUpConfig().scope, 'invalid')
+  assert.equal(server.getQuickFollowUpConfig().enabled, false)
+
+  const sBad = sendSseChat(server, [{ role: 'user', content: '非法ID不放宽' }], TARGET_DM)
+  const eBad = await waitFor(() => webhooks[1])
+  const tBad = Date.now()
+  const rBad = await callMcpHttp(server, token, 'dot_reply', { request_id: eBad.data.request_id, text: '未挂起' })
+  assert.equal(rBad.ok, true)
+  assert.ok(Date.now() - tBad < 1500, 'invalid non-empty thread ID must fail closed')
+  assert.equal((await sBad).content, '未挂起')
+
+  // Enable live for TARGET_DM only with short test hold.
   server.setQuickFollowUpConfig({ quickFollowUpSeconds: 3, quickFollowUpThreadId: TARGET_DM })
 
   const m1 = [{ role: 'user', content: '专属一' }]
   const sse1 = sendSseChat(server, m1, TARGET_DM)
-  const e1 = await waitFor(() => webhooks[1])
+  const e1 = await waitFor(() => webhooks[2])
   const cloudId = e1.data.request_id
   const hold1 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '专属答一' })
   assert.equal((await sse1).content, '专属答一')
@@ -355,10 +408,11 @@ test('isolation: default OFF when thread empty; other DM never interrupts active
 
   // Other DM sends & receives normally via webhook WITHOUT disturbing TARGET_DM's hold window!
   const otherSse = sendSseChat(server, [{ role: 'user', content: '别的窗' }], OTHER_DM)
-  const eOther = await waitFor(() => webhooks[2])
+  const eOther = await waitFor(() => webhooks[3])
   assert.equal(eOther.data.thread_id, OTHER_DM)
   const rOther = await callMcpHttp(server, token, 'dot_reply', { request_id: eOther.data.request_id, text: '别的窗答' })
   assert.equal(rOther.ok, true)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(OTHER_DM), false)
   assert.equal((await otherSse).content, '别的窗答')
   assert.equal(server.quickFollowUp.hasLiveHoldWindow(TARGET_DM), true, 'other DM must NOT break target DM hold window')
 
@@ -368,7 +422,7 @@ test('isolation: default OFF when thread empty; other DM never interrupts active
   const gate = await hold1
   assert.equal(gate.reason, 'steering_required')
   assert.equal(gate.steer_version, 1)
-  assert.equal(webhooks.length, 3, 'target DM follow-up used hold window, not a 4th webhook')
+  assert.equal(webhooks.length, 4, 'target DM follow-up used hold window, not a 5th webhook')
 
   const done2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '专属答二', steer_version: 1 })
   assert.equal((await sse2).content, '专属答二')
@@ -783,17 +837,18 @@ test('concurrency guard: parallel requests in target DM never collide or open ov
   assert.equal((await holdB).ok, true)
 })
 
-test('plugin activate & hot settings reload: defaults disabled, live enable/disable via onDidChange without restart', async (t) => {
+test('plugin activate & hot settings reload: defaults ON (90s all chats) out of the box, live reload via onDidChange without restart', async (t) => {
   const dir = await makeTempDir()
   process.env.ALMA_DOT_STATE_PATH = path.join(dir, 'state.json')
   t.after(() => { delete process.env.ALMA_DOT_STATE_PATH })
 
+  // Omit quickFollowUpSeconds and quickFollowUpThreadId completely to test out-of-the-box defaults.
   const settings = new Map([
     ['enabled', true],
     ['port', 0],
     ['baseUrl', 'https://dot.example.com'],
-    ['quickFollowUpSeconds', 90],
-    ['quickFollowUpThreadId', ''],
+    ['smoothStream', false],
+    ['instantAck', false],
   ])
   const listeners = new Set()
   const context = {
@@ -816,15 +871,51 @@ test('plugin activate & hot settings reload: defaults disabled, live enable/disa
   const handle = await activate(context)
   registerCleanup(t, dir, handle)
 
-  assert.equal(handle.server.getQuickFollowUpConfig().quickFollowUpSeconds, 90)
-  assert.equal(handle.server.getQuickFollowUpConfig().quickFollowUpThreadId, '')
-  assert.equal(handle.server.getQuickFollowUpConfig().enabled, false)
+  // Default plugin config is ON for all normal Dot chats at 90 seconds.
+  const initialCfg = handle.server.getQuickFollowUpConfig()
+  assert.equal(initialCfg.quickFollowUpSeconds, 90)
+  assert.equal(initialCfg.quickFollowUpThreadId, '')
+  assert.equal(initialCfg.scope, 'all')
+  assert.equal(initialCfg.enabled, true)
 
-  // Hot-enable on a synthetic thread ID.
+  // Verify out-of-the-box 90s quick follow-up works on an arbitrary brand-new thread with 1 webhook.
+  const webhooks = []
+  handle.server.mcp.webhookTransport = async ({ body }) => {
+    webhooks.push(JSON.parse(body))
+    return { ok: true, status: 200, body: '' }
+  }
+  const { token } = await seedOfficialAuth(handle.server)
+  const freshThread = 'any_fresh_dot_thread_01'
+  const m1 = [{ role: 'user', content: '开箱即用一' }]
+  const s1 = sendSseChat(handle.server, m1, freshThread)
+  const e1 = await waitFor(() => webhooks[0])
+  const cloudId = e1.data.request_id
+  const hold1 = callMcpHttp(handle.server, token, 'dot_reply', { request_id: cloudId, text: '开箱答一' })
+  assert.equal((await s1).content, '开箱答一')
+  assert.equal(handle.server.quickFollowUp.hasLiveHoldWindow(freshThread), true)
+
+  const m2 = [...m1, { role: 'assistant', content: '开箱答一' }, { role: 'user', content: '开箱即用二' }]
+  const s2 = sendSseChat(handle.server, m2, freshThread)
+  const gate = await hold1
+  assert.equal(gate.reason, 'steering_required')
+  assert.equal(gate.steer_version, 1)
+  assert.equal(webhooks.length, 1)
+  const hold2 = callMcpHttp(handle.server, token, 'dot_reply', { request_id: cloudId, text: '开箱答二', steer_version: 1 })
+  assert.equal((await s2).content, '开箱答二')
+
+  // Hot-narrow to TARGET_DM via onDidChange: immediately closes freshThread's idle hold window.
   settings.set('quickFollowUpThreadId', TARGET_DM)
   for (const fn of listeners) await fn({ key: 'quickFollowUpThreadId' })
-  assert.equal(handle.server.getQuickFollowUpConfig().enabled, true)
+  assert.equal((await hold2).ok, true)
+  assert.equal(handle.server.quickFollowUp.hasLiveHoldWindow(freshThread), false)
+  assert.equal(handle.server.getQuickFollowUpConfig().scope, 'thread')
   assert.equal(handle.server.getQuickFollowUpConfig().quickFollowUpThreadId, TARGET_DM)
+
+  // Hot-widen to '*' -> scope='all', enabled=true.
+  settings.set('quickFollowUpThreadId', '*')
+  for (const fn of listeners) await fn({ key: 'quickFollowUpThreadId' })
+  assert.equal(handle.server.getQuickFollowUpConfig().scope, 'all')
+  assert.equal(handle.server.getQuickFollowUpConfig().enabled, true)
 
   // Hot-disable by setting seconds to 0.
   settings.set('quickFollowUpSeconds', 0)
@@ -846,9 +937,9 @@ test('regression (a): cancelling or disposing during async handoff verification 
     pendingCountForThread: () => pendingSet.size,
     isPending: (id) => pendingSet.has(id),
     getPendingMeta: (id) => id === 'req_1'
-      ? { request_id: 'req_1', thread_id: TARGET_DM, text: '第一句', history: history1, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }
+      ? { request_id: 'req_1', thread_id: TARGET_DM, isStream: true, text: '第一句', history: history1, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }
       : id === 'req_2'
-        ? { request_id: 'req_2', thread_id: TARGET_DM, text: '第二句', history: history2, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }
+        ? { request_id: 'req_2', thread_id: TARGET_DM, isStream: true, text: '第二句', history: history2, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }
         : null,
     reply: async (id) => { pendingSet.delete(id); return { ok: true, request_id: id, thread_id: TARGET_DM } },
     commitSteerHandoff: async (id) => pendingSet.has(id),
@@ -942,7 +1033,7 @@ test('regression (b): missing Turn 1 subscription binding skips hold window with
     verifySoleOfficialClient: async () => ({ ok: true, clientId: 'cl_official_1', subscriptionId: 'sub_official_1' }),
     compat: {
       pendingCountForThread: () => 0,
-      getPendingMeta: () => ({ request_id: 'req_nobind', thread_id: TARGET_DM, text: 'hi', history: [{ role: 'user', text: 'hi' }], partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }),
+      getPendingMeta: () => ({ request_id: 'req_nobind', thread_id: TARGET_DM, isStream: true, text: 'hi', history: [{ role: 'user', text: 'hi' }], partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }),
       reply: async (id) => { replied = true; return { ok: true, request_id: id, thread_id: TARGET_DM } },
     },
     config: { quickFollowUpSeconds: 5, quickFollowUpThreadId: TARGET_DM },
@@ -1148,8 +1239,8 @@ test('regression (e): long history (>30 turns with recent_truncated=true) uses s
       pendingCountForThread: () => pendingSet.size,
       isPending: (id) => pendingSet.has(id),
       getPendingMeta: (id) => id === 'req_c1'
-        ? { request_id: 'req_c1', thread_id: TARGET_DM, text: '一', history: h1, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }
-        : { request_id: 'req_c2', thread_id: TARGET_DM, text: '二', history: h2, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } },
+        ? { request_id: 'req_c1', thread_id: TARGET_DM, isStream: true, text: '一', history: h1, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } }
+        : { request_id: 'req_c2', thread_id: TARGET_DM, isStream: true, text: '二', history: h2, partsCount: 0, partsPrefix: '', flow: { steers: [], acknowledged: 0 } },
       reply: async (id) => { pendingSet.delete(id); return { ok: true, request_id: id, thread_id: TARGET_DM } },
     },
     config: { quickFollowUpSeconds: 5, quickFollowUpThreadId: TARGET_DM },
@@ -1164,4 +1255,410 @@ test('regression (e): long history (>30 turns with recent_truncated=true) uses s
   assert.equal((await holdC).ok, true)
   assert.equal(published.length, 1, 'cross_thread_context must bypass hold and emit normal webhook')
   bridge.dispose()
+})
+
+
+test('v0.4.2 scope: "" and "*" auto-enable on arbitrary new threads without binding; 0 disables globally; invalid non-empty fails closed', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer({
+    port: 0,
+    statePath: path.join(dir, 'state.json'),
+    baseUrl: 'https://dot.example.com',
+    watch: false,
+    smoothStream: false,
+    instantAck: false,
+    crossThreadContinuity: false,
+    quickFollowUpSeconds: 3,
+    quickFollowUpThreadId: '',
+    webhookTransport: async ({ body }) => { webhooks.push(JSON.parse(body)); return { ok: true, status: 200, body: '' } },
+  })
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+
+  // 1. Empty string "" works automatically on any brand-new thread without binding.
+  {
+    const th = 'thread_scope_empty_01'
+    const m1 = [{ role: 'user', content: '空串首句' }]
+    const s1 = sendSseChat(server, m1, th)
+    const e1 = await waitFor(() => webhooks[0])
+    const cloudId = e1.data.request_id
+    const hold1 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '空串首答' })
+    assert.equal((await s1).content, '空串首答')
+    assert.equal(server.quickFollowUp.hasLiveHoldWindow(th), true)
+
+    const m2 = [...m1, { role: 'assistant', content: '空串首答' }, { role: 'user', content: '空串续问' }]
+    const s2 = sendSseChat(server, m2, th)
+    const gate = await hold1
+    assert.equal(gate.reason, 'steering_required')
+    assert.equal(gate.steer_version, 1)
+    assert.equal(webhooks.length, 1)
+
+    const hold2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '空串续答', steer_version: 1 })
+    assert.equal((await s2).content, '空串续答')
+    server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+    assert.equal((await hold2).ok, true)
+  }
+
+  // 2. Wildcard "*" works automatically on any brand-new thread without binding.
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 3, quickFollowUpThreadId: '*' })
+  assert.equal(server.getQuickFollowUpConfig().scope, 'all')
+  assert.equal(server.getQuickFollowUpConfig().enabled, true)
+  {
+    const nBefore = webhooks.length
+    const th = 'thread_scope_star_02'
+    const m1 = [{ role: 'user', content: '星号首句' }]
+    const s1 = sendSseChat(server, m1, th)
+    const e1 = await waitFor(() => webhooks[nBefore])
+    const cloudId = e1.data.request_id
+    const hold1 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '星号首答' })
+    assert.equal((await s1).content, '星号首答')
+
+    const m2 = [...m1, { role: 'assistant', content: '星号首答' }, { role: 'user', content: '星号续问' }]
+    const s2 = sendSseChat(server, m2, th)
+    const gate = await hold1
+    assert.equal(gate.reason, 'steering_required')
+    assert.equal(webhooks.length, nBefore + 1)
+
+    const hold2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '星号续答', steer_version: 1 })
+    assert.equal((await s2).content, '星号续答')
+    server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+    assert.equal((await hold2).ok, true)
+  }
+})
+
+test('v0.4.2 dual-session concurrent independent hold: Thread A & Thread B hold simultaneously, follow up B then A over 2 webhooks, plus hot-reload narrowing & widening', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer({
+    port: 0,
+    statePath: path.join(dir, 'state.json'),
+    baseUrl: 'https://dot.example.com',
+    watch: false,
+    smoothStream: false,
+    instantAck: false,
+    crossThreadContinuity: false,
+    quickFollowUpSeconds: 5,
+    quickFollowUpThreadId: '',
+    webhookTransport: async ({ body }) => { webhooks.push(JSON.parse(body)); return { ok: true, status: 200, body: '' } },
+  })
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+
+  const threadA = 'thread_dual_alpha_01'
+  const threadB = 'thread_dual_beta_02'
+
+  // Open independent hold on Thread A.
+  const mA1 = [{ role: 'user', content: 'A首句' }]
+  const sA1 = sendSseChat(server, mA1, threadA)
+  const eA1 = await waitFor(() => webhooks.find((w) => w.data.thread_id === threadA))
+  const cloudA = eA1.data.request_id
+  const holdA1 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudA, text: 'A首答' })
+  assert.equal((await sA1).content, 'A首答')
+
+  // Open independent hold on Thread B simultaneously.
+  const mB1 = [{ role: 'user', content: 'B首句' }]
+  const sB1 = sendSseChat(server, mB1, threadB)
+  const eB1 = await waitFor(() => webhooks.find((w) => w.data.thread_id === threadB))
+  const cloudB = eB1.data.request_id
+  assert.notEqual(cloudA, cloudB)
+  const holdB1 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudB, text: 'B首答' })
+  assert.equal((await sB1).content, 'B首答')
+
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadA), true)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadB), true)
+  assert.equal(server.quickFollowUp.activeHoldCount(), 2)
+  assert.equal(webhooks.length, 2)
+
+  // Follow up in B first: rides cloudB without disturbing A's hold window!
+  const mB2 = [...mB1, { role: 'assistant', content: 'B首答' }, { role: 'user', content: 'B续问' }]
+  const sB2 = sendSseChat(server, mB2, threadB)
+  const gateB = await holdB1
+  assert.equal(gateB.reason, 'steering_required')
+  assert.equal(gateB.steer_version, 1)
+  assert.deepEqual(gateB.updates, ['B续问'])
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadA), true, 'Thread B follow-up must not touch Thread A hold')
+  assert.equal(webhooks.length, 2)
+
+  const holdB2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudB, text: 'B续答', steer_version: 1 })
+  assert.equal((await sB2).content, 'B续答')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadB), true)
+
+  // Now switch back and follow up in A: rides cloudA without disturbing B's hold window!
+  const mA2 = [...mA1, { role: 'assistant', content: 'A首答' }, { role: 'user', content: 'A续问' }]
+  const sA2 = sendSseChat(server, mA2, threadA)
+  const gateA = await holdA1
+  assert.equal(gateA.reason, 'steering_required')
+  assert.equal(gateA.steer_version, 1)
+  assert.deepEqual(gateA.updates, ['A续问'])
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadB), true, 'Thread A follow-up must not touch Thread B hold')
+  assert.equal(webhooks.length, 2, 'only 2 webhooks total across 4 turns in 2 threads')
+
+  const holdA2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudA, text: 'A续答', steer_version: 1 })
+  assert.equal((await sA2).content, 'A续答')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadA), true)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadB), true)
+
+  // Hot-narrow from all -> threadA: immediately closes B's idle hold while preserving A's!
+  server.setQuickFollowUpConfig({ quickFollowUpThreadId: threadA })
+  assert.equal((await holdB2).ok, true)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadB), false)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadA), true)
+
+  // Hot-widen from threadA -> "" (all): preserves A's existing hold session!
+  server.setQuickFollowUpConfig({ quickFollowUpThreadId: '' })
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(threadA), true)
+
+  // Hot-disable via quickFollowUpSeconds: 0: immediately releases all remaining idle holds!
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+  assert.equal((await holdA2).ok, true)
+  assert.equal(server.quickFollowUp.activeSessionCount(), 0)
+})
+
+test('v0.4.2 capacity limit & safe eviction: evicts earliest idle hold (capacity_evicted) and never evicts active in-flight replies', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer({
+    port: 0,
+    statePath: path.join(dir, 'state.json'),
+    baseUrl: 'https://dot.example.com',
+    watch: false,
+    smoothStream: false,
+    instantAck: false,
+    crossThreadContinuity: false,
+    quickFollowUpSeconds: 5,
+    quickFollowUpThreadId: '',
+    quickFollowUpMaxConcurrent: 2,
+    webhookTransport: async ({ body }) => { webhooks.push(JSON.parse(body)); return { ok: true, status: 200, body: '' } },
+  })
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+
+  const openThreadHold = async (th, label) => {
+    const m1 = [{ role: 'user', content: `${label}一` }]
+    const s1 = sendSseChat(server, m1, th)
+    const ev = await waitFor(() => webhooks.find((w) => w.data.thread_id === th && w.data.text === `${label}一`))
+    const cloudId = ev.data.request_id
+    const hold = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: `${label}答一` })
+    assert.equal((await s1).content, `${label}答一`)
+    return { th, m1, cloudId, hold }
+  }
+
+  // Case 1: 2 idle holds (A, B) -> C opens -> A (earliest idle) is evicted with capacity_evicted; B & C stay open.
+  const tA = await openThreadHold('thread_cap_A01', 'A')
+  const tB = await openThreadHold('thread_cap_B02', 'B')
+  assert.equal(server.quickFollowUp.activeHoldCount(), 2)
+
+  const tC = await openThreadHold('thread_cap_C03', 'C')
+  assert.equal((await tA.hold).ok, true, 'evicted idle hold resolves cleanly with ok:true')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(tA.th), false)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(tB.th), true)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(tC.th), true)
+  assert.equal(server.quickFollowUp.activeHoldCount(), 2)
+  assert.ok(
+    server.telemetry.recent(50).some((e) => e.stage === 'quick_followup_hold' && e.request_id === tA.cloudId && e.hold_outcome === 'capacity_evicted'),
+    'telemetry must record capacity_evicted for earliest idle session',
+  )
+
+  // Case 2: B becomes ACTIVE (waiting for cloud follow-up reply), C is IDLE -> D opens -> C is evicted, B is UNTOUCHED!
+  const mB2 = [...tB.m1, { role: 'assistant', content: 'B答一' }, { role: 'user', content: 'B续问' }]
+  const sB2 = sendSseChat(server, mB2, tB.th)
+  assert.equal((await tB.hold).reason, 'steering_required')
+
+  const tD = await openThreadHold('thread_cap_D04', 'D')
+  assert.equal((await tC.hold).ok, true, 'idle C must be evicted instead of active B')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(tC.th), false)
+  assert.equal(server.quickFollowUp.hasActiveCloudSession(tB.cloudId), true, 'active in-flight B must NEVER be evicted')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(tD.th), true)
+
+  // Case 3: Both B and D are ACTIVE (waiting for cloud follow-up replies) -> E finishes Turn 1 ->
+  // E conservatively skips opening a hold window (returns immediately) while neither B nor D is evicted!
+  const mD2 = [...tD.m1, { role: 'assistant', content: 'D答一' }, { role: 'user', content: 'D续问' }]
+  const sD2 = sendSseChat(server, mD2, tD.th)
+  assert.equal((await tD.hold).reason, 'steering_required')
+
+  const mE1 = [{ role: 'user', content: 'E一' }]
+  const sE1 = sendSseChat(server, mE1, 'thread_cap_E05')
+  const evE = await waitFor(() => webhooks.find((w) => w.data.thread_id === 'thread_cap_E05'))
+  const tStartE = Date.now()
+  const rE = await callMcpHttp(server, token, 'dot_reply', { request_id: evE.data.request_id, text: 'E答一' })
+  assert.equal(rE.ok, true)
+  assert.ok(Date.now() - tStartE < 1500, 'E must not hold when all slots are active in-flight')
+  assert.equal((await sE1).content, 'E答一')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow('thread_cap_E05'), false)
+  assert.equal(server.quickFollowUp.hasActiveCloudSession(tB.cloudId), true)
+  assert.equal(server.quickFollowUp.hasActiveCloudSession(tD.cloudId), true)
+
+  // Both B and D still finish their cloud follow-up replies cleanly!
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+  const rB2 = await callMcpHttp(server, token, 'dot_reply', { request_id: tB.cloudId, text: 'B答二', steer_version: 1 })
+  const rD2 = await callMcpHttp(server, token, 'dot_reply', { request_id: tD.cloudId, text: 'D答二', steer_version: 1 })
+  assert.equal(rB2.ok, true)
+  assert.equal(rD2.ok, true)
+  assert.equal((await sB2).content, 'B答二')
+  assert.equal((await sD2).content, 'D答二')
+})
+
+test('v0.4.2 non-streaming (stream: false) requests never open hold windows and bypass active hold safely', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer({
+    port: 0,
+    statePath: path.join(dir, 'state.json'),
+    baseUrl: 'https://dot.example.com',
+    watch: false,
+    smoothStream: false,
+    instantAck: false,
+    crossThreadContinuity: false,
+    quickFollowUpSeconds: 5,
+    quickFollowUpThreadId: '',
+    webhookTransport: async ({ body }) => { webhooks.push(JSON.parse(body)); return { ok: true, status: 200, body: '' } },
+  })
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+
+  const th = 'thread_nonstream_01'
+
+  // 1. Non-streaming Turn 1 finishes immediately without opening a hold window.
+  const j1 = sendJsonChat(server, [{ role: 'user', content: '非流式一' }], th)
+  const e1 = await waitFor(() => webhooks[0])
+  const t0 = Date.now()
+  const r1 = await callMcpHttp(server, token, 'dot_reply', { request_id: e1.data.request_id, text: '非流式答一' })
+  assert.equal(r1.ok, true)
+  assert.ok(Date.now() - t0 < 1500, 'non-streaming Turn 1 must not open a hold window')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(th), false)
+  assert.equal((await j1).content, '非流式答一')
+
+  // 2. Streaming Turn 1 opens hold, then a non-streaming Turn 2 on the same thread releases hold & uses normal webhook.
+  const m1 = [{ role: 'user', content: '流式一' }]
+  const s1 = sendSseChat(server, m1, th)
+  const e2 = await waitFor(() => webhooks[1])
+  const hold = callMcpHttp(server, token, 'dot_reply', { request_id: e2.data.request_id, text: '流式答一' })
+  assert.equal((await s1).content, '流式答一')
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(th), true)
+
+  const m2 = [...m1, { role: 'assistant', content: '流式答一' }, { role: 'user', content: '后台非流式二' }]
+  const j2 = sendJsonChat(server, m2, th)
+  assert.equal((await hold).ok, true, 'non-streaming follow-up must release active hold cleanly')
+  const e3 = await waitFor(() => webhooks[2])
+  const r3 = await callMcpHttp(server, token, 'dot_reply', { request_id: e3.data.request_id, text: '后台非流式答二' })
+  assert.equal(r3.ok, true)
+  assert.equal(server.quickFollowUp.hasLiveHoldWindow(th), false)
+  assert.equal((await j2).content, '后台非流式答二')
+})
+
+test('v0.4.2 multi-session noteClientToolActivity attribution: request_id/thread_id refresh only matching session; unscoped tools refresh only sole unconfirmed session', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer({
+    port: 0,
+    statePath: path.join(dir, 'state.json'),
+    baseUrl: 'https://dot.example.com',
+    watch: false,
+    smoothStream: false,
+    instantAck: false,
+    crossThreadContinuity: false,
+    quickFollowUpSeconds: 5,
+    quickFollowUpThreadId: '',
+    quickFollowUpPickupTimeoutMs: 280,
+    webhookTransport: async ({ body }) => { webhooks.push(JSON.parse(body)); return { ok: true, status: 200, body: '' } },
+    runner: async (args) => args[0] === 'threads' ? { stdout: '[]', code: 0 } : { stdout: '{"messages":[]}', code: 0 },
+  })
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+
+  const thA = 'thread_act_A01'
+  const thB = 'thread_act_B02'
+
+  // Subcase 1: Both A and B are handed off awaiting pickup confirmation.
+  // Calling thread-scoped tool for A keeps ONLY A alive past pickupTimeoutMs while B expires on time!
+  {
+    const mA1 = [{ role: 'user', content: '活动A1' }]
+    const sA1 = sendSseChat(server, mA1, thA)
+    const eA = await waitFor(() => webhooks.find((w) => w.data.thread_id === thA && w.data.text === '活动A1'))
+    const cloudA = eA.data.request_id
+    const holdA = callMcpHttp(server, token, 'dot_reply', { request_id: cloudA, text: 'A1答' })
+    assert.equal((await sA1).content, 'A1答')
+
+    const mB1 = [{ role: 'user', content: '活动B1' }]
+    const sB1 = sendSseChat(server, mB1, thB)
+    const eB = await waitFor(() => webhooks.find((w) => w.data.thread_id === thB && w.data.text === '活动B1'))
+    const cloudB = eB.data.request_id
+    const holdB = callMcpHttp(server, token, 'dot_reply', { request_id: cloudB, text: 'B1答' })
+    assert.equal((await sB1).content, 'B1答')
+
+    // Hand off both A and B simultaneously.
+    const sA2 = sendSseChat(server, [...mA1, { role: 'assistant', content: 'A1答' }, { role: 'user', content: 'A2' }], thA)
+    const sB2 = sendSseChat(server, [...mB1, { role: 'assistant', content: 'B1答' }, { role: 'user', content: 'B2' }], thB)
+    assert.equal((await holdA).reason, 'steering_required')
+    assert.equal((await holdB).reason, 'steering_required')
+
+    // Repeatedly call unscoped tool (must NOT extend either when 2 unconfirmed exist) +
+    // thread_id=thA tool (must extend ONLY A, NOT B).
+    for (let i = 0; i < 4; i++) {
+      await delay(95)
+      await callMcpHttp(server, token, 'alma_list_threads', {})
+      await callMcpHttp(server, token, 'alma_thread_read', { thread_id: thA })
+    }
+
+    // By ~380ms (>280ms), B must have timed out unconfirmed while A is still alive!
+    const resB2 = await sB2
+    assert.match(resB2.content, /尚未收到 ChatGPT Dot 确认回复/)
+    assert.equal(server.quickFollowUp.hasActiveCloudSession(cloudB), false)
+    assert.equal(server.quickFollowUp.hasActiveCloudSession(cloudA), true, 'thread-scoped tool must keep A alive')
+
+    // Now that A is the SOLE unconfirmed session, unscoped tool keeps A alive too!
+    await delay(140)
+    await callMcpHttp(server, token, 'alma_list_threads', {})
+    await delay(180)
+    assert.equal(server.quickFollowUp.hasActiveCloudSession(cloudA), true, 'unscoped tool must refresh sole unconfirmed session')
+
+    server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+    const rA2 = await callMcpHttp(server, token, 'dot_reply', { request_id: cloudA, text: 'A2成功', steer_version: 1 })
+    assert.equal(rA2.ok, true)
+    assert.equal((await sA2).content, 'A2成功')
+  }
+
+  // Subcase 2: request_id-scoped tool refreshes ONLY the matching cloud session, not the other unconfirmed session.
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 5, quickFollowUpThreadId: '' })
+  {
+    const mA1 = [{ role: 'user', content: 'req归属A1' }]
+    const sA1 = sendSseChat(server, mA1, thA)
+    const eA = await waitFor(() => webhooks.find((w) => w.data.text === 'req归属A1'))
+    const cloudA = eA.data.request_id
+    const holdA = callMcpHttp(server, token, 'dot_reply', { request_id: cloudA, text: 'rA1答' })
+    assert.equal((await sA1).content, 'rA1答')
+
+    const mB1 = [{ role: 'user', content: 'req归属B1' }]
+    const sB1 = sendSseChat(server, mB1, thB)
+    const eB = await waitFor(() => webhooks.find((w) => w.data.text === 'req归属B1'))
+    const cloudB = eB.data.request_id
+    const holdB = callMcpHttp(server, token, 'dot_reply', { request_id: cloudB, text: 'rB1答' })
+    assert.equal((await sB1).content, 'rB1答')
+
+    const sA2 = sendSseChat(server, [...mA1, { role: 'assistant', content: 'rA1答' }, { role: 'user', content: 'rA2' }], thA)
+    const sB2 = sendSseChat(server, [...mB1, { role: 'assistant', content: 'rB1答' }, { role: 'user', content: 'rB2' }], thB)
+    assert.equal((await holdA).reason, 'steering_required')
+    assert.equal((await holdB).reason, 'steering_required')
+
+    // Direct request_id-scoped tool activity on cloudA must keep ONLY cloudA alive while cloudB expires.
+    for (let i = 0; i < 4; i++) {
+      await delay(95)
+      server.quickFollowUp.noteClientToolActivity('cl_official_1', 'dot_read_inbox', cloudA, undefined)
+    }
+    const resB2 = await sB2
+    assert.match(resB2.content, /尚未收到 ChatGPT Dot 确认回复/)
+    assert.equal(server.quickFollowUp.hasActiveCloudSession(cloudB), false)
+    assert.equal(server.quickFollowUp.hasActiveCloudSession(cloudA), true)
+
+    server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+    const rA2 = await callMcpHttp(server, token, 'dot_reply', { request_id: cloudA, text: 'rA2成功', steer_version: 1 })
+    assert.equal(rA2.ok, true)
+    assert.equal((await sA2).content, 'rA2成功')
+  }
 })

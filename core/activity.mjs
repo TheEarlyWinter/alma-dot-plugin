@@ -1,9 +1,8 @@
 // Real-time activity tracker for AlmaDot:
 // - Translates local MCP tool calls into human-readable Chinese status lines with zero extra cloud RTT.
-// - Surfaces live status via three channels simultaneously so Alma's autoCollapseReasoning never hides it:
-//   1. Native desktop loading toast (`context.ui.withProgress`, cancellable)
-//   2. Per-thread dynamic StatusBarItem (`啥子龙 · 正在看你发来的图片… (7s)`)
-//   3. SSE `reasoning_content` timeline (only before body streaming starts, so text parts never fragment)
+// - Surfaces live status via non-intrusive channels (zero floating progress popups):
+//   1. Dynamic StatusBarItem text/tooltip (shown only in Dot chat threads)
+//   2. SSE `reasoning_content` / `alma_status` timeline (only before body streaming starts, so text parts never fragment)
 
 const TOOL_LABELS = {
   dot_read_inbox: '正在翻看完整上下文…',
@@ -42,31 +41,21 @@ function fmtElapsedSec(ms) {
 
 export class ActivityTracker {
   #active = new Map() // requestId -> state
-  #ui
   #getName
-  #onCancel
   #onStatusChange
   #onLabelChange
-  #delayMs
   #heartbeatMs
   #disposed = false
 
   constructor({
-    ui = null,
     getDisplayName = () => 'ChatGPT Dot',
-    onCancel = null,
     onStatusChange = null,
     onLabelChange = null,
-    progressToastDelayMs = 1200,
     heartbeatMs = 3000,
   } = {}) {
-    this.#ui = ui
     this.#getName = typeof getDisplayName === 'function' ? getDisplayName : () => 'ChatGPT Dot'
-    this.#onCancel = typeof onCancel === 'function' ? onCancel : null
     this.#onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : null
     this.#onLabelChange = typeof onLabelChange === 'function' ? onLabelChange : null
-    this.#delayMs = Number.isFinite(Number(progressToastDelayMs)) && Number(progressToastDelayMs) >= 0
-      ? Number(progressToastDelayMs) : 1200
     this.#heartbeatMs = Number.isFinite(Number(heartbeatMs)) && Number(heartbeatMs) >= 500
       ? Number(heartbeatMs) : 3000
   }
@@ -80,48 +69,6 @@ export class ActivityTracker {
     try { this.#onStatusChange(this.currentSummary()) } catch {}
   }
 
-  #ensureToast(state) {
-    if (this.#disposed || state.closed || state.toastStarted || typeof this.#ui?.withProgress !== 'function') return
-    state.toastStarted = true
-    const title = this.#displayName()
-    let finishToast
-    const donePromise = new Promise((resolve) => { finishToast = resolve })
-    state.finishToast = finishToast
-    void Promise.resolve().then(() => this.#ui.withProgress(
-      { title, cancellable: Boolean(this.#onCancel) },
-      async (progress, token) => {
-        state.progressReporter = progress
-        this.#reportToast(state)
-        // Poll cancellation token cheaply while active so Cancel button works promptly.
-        const check = setInterval(() => {
-          if (state.closed) { clearInterval(check); return }
-          if (token?.isCancellationRequested) {
-            clearInterval(check)
-            state.cancelledByUser = true
-            this.#onCancel?.(state.requestId)
-            finishToast()
-          }
-        }, 150)
-        check.unref?.()
-        try {
-          await donePromise
-        } finally {
-          clearInterval(check)
-          state.progressReporter = null
-        }
-      },
-    )).catch(() => {})
-  }
-
-  #reportToast(state) {
-    if (!state.progressReporter || state.closed) return
-    const elapsed = Date.now() - state.startedAt
-    const suffix = elapsed >= 3000 ? ` (${fmtElapsedSec(elapsed)})` : ''
-    try {
-      state.progressReporter.report({ message: `${state.label}${suffix}` })
-    } catch {}
-  }
-
   start(requestId, { threadId } = {}) {
     if (this.#disposed || !requestId) return
     this.finish(requestId)
@@ -133,22 +80,9 @@ export class ActivityTracker {
       explicit: false,
       firstBody: false,
       closed: false,
-      toastStarted: false,
-      progressReporter: null,
-      finishToast: null,
-      delayTimer: null,
       heartbeatTimer: null,
     }
     this.#active.set(requestId, state)
-    if (this.#delayMs === 0) {
-      this.#ensureToast(state)
-    } else {
-      state.delayTimer = setTimeout(() => {
-        state.delayTimer = null
-        if (!state.closed && !state.firstBody) this.#ensureToast(state)
-      }, this.#delayMs)
-      state.delayTimer.unref?.()
-    }
     state.heartbeatTimer = setInterval(() => {
       if (state.closed || state.firstBody) return
       const elapsed = Date.now() - state.startedAt
@@ -160,22 +94,19 @@ export class ActivityTracker {
       if (state.label !== prevLabel && this.#onLabelChange) {
         try { this.#onLabelChange(state.requestId, state.label) } catch {}
       }
-      this.#reportToast(state)
       this.#emitStatus()
     }, this.#heartbeatMs)
     state.heartbeatTimer.unref?.()
     this.#emitStatus()
   }
 
-  update(requestId, label, { explicit = true, showToastNow = false } = {}) {
+  update(requestId, label, { explicit = true } = {}) {
     const state = this.#active.get(requestId)
     if (!state || state.closed) return
     const clean = String(label || '').trim().slice(0, 120)
     if (!clean) return
     state.label = clean
     if (explicit) state.explicit = true
-    if (showToastNow && !state.firstBody) this.#ensureToast(state)
-    this.#reportToast(state)
     this.#emitStatus()
   }
 
@@ -193,7 +124,7 @@ export class ActivityTracker {
       targetId = this.#active.keys().next().value
     }
     if (!targetId) return null
-    this.update(targetId, label, { explicit: true, showToastNow: true })
+    this.update(targetId, label, { explicit: true })
     return { requestId: targetId, label }
   }
 
@@ -202,8 +133,6 @@ export class ActivityTracker {
     if (!state || state.closed) return
     state.firstBody = true
     state.label = '正在回复中…'
-    if (state.delayTimer) { clearTimeout(state.delayTimer); state.delayTimer = null }
-    if (state.finishToast) { state.finishToast(); state.finishToast = null }
     this.#emitStatus()
   }
 
@@ -211,9 +140,7 @@ export class ActivityTracker {
     const state = this.#active.get(requestId)
     if (!state) return
     state.closed = true
-    if (state.delayTimer) { clearTimeout(state.delayTimer); state.delayTimer = null }
     if (state.heartbeatTimer) { clearInterval(state.heartbeatTimer); state.heartbeatTimer = null }
-    if (state.finishToast) { state.finishToast(); state.finishToast = null }
     this.#active.delete(requestId)
     this.#emitStatus()
   }
