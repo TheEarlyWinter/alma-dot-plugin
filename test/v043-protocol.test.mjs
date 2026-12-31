@@ -177,6 +177,9 @@ test('v0.4.3 protocol: providerInstructions marks needs_input as a non-blocking 
   assert.match(text, /unless a dot_cancel_request arrives/)
   // The old wording told the model to park the turn on needs_input.
   assert.equal(/等待用户补充或需要用户去 ChatGPT 官方端审批\/接管云电脑时用 dot_progress 的 needs_input/.test(text), false)
+  // dot_message_user guidance matches the tool description wording ("投递", not "提醒").
+  assert.match(text, /默认发回专属主聊天室、自动进入上下文并支持忙时自动排队投递/)
+  assert.equal(text.includes('忙时自动排队提醒'), false)
 })
 
 test('v0.4.3 protocol: dot_message_user copy drops the false Alma alert promise; alma_herdr_dispatch requires workspace or cwd', async (t) => {
@@ -248,6 +251,49 @@ test('v0.4.3 protocol: SSE reasoning deltas no longer emit the dead alma_status 
 
   const source = await fs.readFile(new URL('../core/openai-compat.mjs', import.meta.url), 'utf8')
   assert.equal(source.includes('alma_status'), false, 'dead alma_status field must stay out of core/openai-compat.mjs')
+})
+
+test('v0.4.3 protocol: emitLiveStatus with reasoning:false updates progress only and never writes an empty SSE shell frame', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer(holdServerConfig(dir, webhooks, { quickFollowUpSeconds: 0 }))
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+
+  const ssePromise = sendSseChat(server, [{ role: 'user', content: '心跳测试' }])
+  const ev = await waitFor(() => webhooks[0])
+  const requestId = ev.data.request_id
+
+  // Heartbeat / activity-label style updates pass reasoning:false: local progress changes,
+  // but nothing (especially no { delta: { role: 'assistant' } } shell) is written to SSE.
+  assert.equal(server.compat.emitLiveStatus(requestId, '心跳状态', { reasoning: false }), true)
+  const row = server.compat.chatStatus().find((r) => r.request_id === requestId)
+  assert.equal(row.progress, '心跳状态')
+
+  // reasoning:true (default) still streams its reasoning line before body paragraphs start.
+  assert.equal(server.compat.emitLiveStatus(requestId, '翻看本地对话', { reasoning: true }), true)
+
+  const reply = await callMcpHttp(server, token, 'dot_reply', { request_id: requestId, text: '好了。' })
+  assert.equal(reply.ok, true)
+  const sse = await ssePromise
+  assert.equal(sse.content, '好了。')
+
+  assert.equal(sse.raw.includes('心跳状态'), false, 'reasoning:false status must never reach the SSE stream')
+  assert.match(sse.raw, /"reasoning_content":"\[动态\] 翻看本地对话\\n"/)
+
+  const deltas = sse.raw.split('\n')
+    .filter((line) => line.startsWith('data: {'))
+    .map((line) => JSON.parse(line.slice(6)).choices[0].delta)
+  for (const delta of deltas) assert.notDeepEqual(delta, { role: 'assistant' }, 'empty shell delta must not be emitted')
+  for (const delta of deltas) {
+    if (delta.role !== undefined) {
+      assert.ok(
+        typeof delta.content === 'string' || typeof delta.reasoning_content === 'string',
+        `unexpected role-only delta: ${JSON.stringify(delta)}`,
+      )
+    }
+  }
 })
 
 test('v0.4.3 hold window: duplicate dot_reply_chunk(final) is idempotent, append/abort stay request_not_pending, stale versions are gated first', async (t) => {

@@ -1207,8 +1207,11 @@ export class OpenAICompatServer {
     if (!clean) return false
     entry.flow.progress = clean
     this.sessions.changed()
-    if (entry.flow.parts.length > 0) return true
-    if (!safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, reasoning ? `[动态] ${clean}\n` : ''))) {
+    // reasoning:false is a status-bar-only update (heartbeats / activity label changes):
+    // keep local state in sync without writing anything to SSE — an empty delta frame
+    // ({ delta: { role: 'assistant' } }) is pure noise now that the status field is gone.
+    if (entry.flow.parts.length > 0 || !reasoning) return true
+    if (!safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, `[动态] ${clean}\n`))) {
       this.#detach(requestId, 'client_disconnected')
       return false
     }

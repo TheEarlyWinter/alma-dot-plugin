@@ -2,7 +2,7 @@
 // - Translates local MCP tool calls into human-readable Chinese status lines with zero extra cloud RTT.
 // - Surfaces live status via non-intrusive channels (zero floating progress popups):
 //   1. Dynamic StatusBarItem text/tooltip (shown only in Dot chat threads)
-//   2. SSE `reasoning_content` / `alma_status` timeline (only before body streaming starts, so text parts never fragment)
+//   2. SSE `reasoning_content` timeline (only before body streaming starts, so text parts never fragment)
 
 const TOOL_LABELS = {
   dot_read_inbox: '正在翻看完整上下文…',
