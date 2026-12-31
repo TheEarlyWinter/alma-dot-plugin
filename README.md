@@ -311,11 +311,7 @@ alma-dot-plugin/
 npm test
 ```
 
-All **118 offline tests** run with zero external dependencies across 8 test files (`all`, `chat`, `cli`, `events`, `files`, `followup-relay`, `jobs`, `v040`), covering OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, plugin activation/disposal, and the experimental follow-up relay.
-
-### Experimental Held `dot_reply` follow-up relay
-
-The Held `dot_reply` follow-up relay is experimental and **disabled by default** (`followUpHoldSec=0`). Real-cloud testing did **not** verify a same-turn MCP follow-up call (No-Go): after a 30-second hold, the next message did not produce a cloud MCP claim and instead triggered exactly one ordinary webhook fallback after 12 seconds. Keep the production setting at `followUpHoldSec=0` and use the ordinary webhook path; this repository branch does not imply that cloud relay is enabled or validated.
+All **104 offline tests** run with zero external dependencies across 7 test files (`all`, `chat`, `cli`, `events`, `files`, `jobs`, `v040`). They cover OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, standard webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, and plugin activation/disposal. ChatGPT Dot events use the ordinary webhook delivery path.
 
 
 ---

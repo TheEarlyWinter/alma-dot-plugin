@@ -113,39 +113,6 @@
           "default": [],
           "description": "Legacy fallback targets. The first is used when no default is configured. Explicit thread IDs are not restricted by this list."
         },
-        "followUpHoldSec": {
-          "type": "number",
-          "default": 0,
-          "minimum": 0,
-          "maximum": 45,
-          "description": "Experimental held dot_reply follow-up relay. Seconds to keep the MCP HTTP response open after the current SSE reply finishes so a same-thread follow-up can continue in the same turn. 0 disables completely (default, zero impact)."
-        },
-        "followUpThreadId": {
-          "type": "string",
-          "default": "",
-          "description": "Experimental relay isolation: when non-empty, only this thread_id may use the follow-up relay window (e.g. a temporary probe thread). Empty means the relay applies same-thread only."
-        },
-        "followUpClaimSec": {
-          "type": "number",
-          "default": 10,
-          "minimum": 2,
-          "maximum": 30,
-          "description": "Experimental relay claim window in seconds. If the holding client does not claim the follow-up with dot_read_inbox(next.request_id) in time, the event falls back to the normal webhook exactly once."
-        },
-        "followUpMaxChain": {
-          "type": "number",
-          "default": 4,
-          "minimum": 1,
-          "maximum": 10,
-          "description": "Experimental relay chain cap. After this many relayed turns the dot_reply no longer holds a window and the conversation returns to normal webhook delivery."
-        },
-        "replyWatchdogMs": {
-          "type": "number",
-          "default": 15000,
-          "minimum": 0,
-          "maximum": 120000,
-          "description": "Experimental relay reply watchdog in milliseconds. If a claimed follow-up goes silent (no dot_progress, dot_reply_chunk, dot_reply or cancel) for this long while still pending, it is delivered via the normal webhook exactly once. 0 disables."
-        },
         "enabled": {
           "type": "boolean",
           "default": true,

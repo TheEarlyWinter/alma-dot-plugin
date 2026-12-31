@@ -15,7 +15,6 @@ import { ActivityTracker } from './activity.mjs'
 import { ContinuityManager } from './continuity.mjs'
 import { ApprovalGate, ProactiveMessenger } from './proactive.mjs'
 import { destroyWebhookAgent } from './webhook.mjs'
-import { FollowUpRelay, NEXT_INSTRUCTION, normalizeFollowUpConfig } from './followup-relay.mjs'
 
 function loopbackHost(host) { return ['127.0.0.1', '::1', 'localhost'].includes(String(host).replace(/^\[|\]$/g, '').toLowerCase()) }
 function json(res, status, body) {
@@ -51,11 +50,6 @@ export async function createDotServer({
   almaApiBase = null,
   defaultNotifyThreadId = '',
   allowedNotifyThreadIds = [],
-  followUpHoldSec = 0,
-  followUpThreadId = '',
-  followUpClaimSec = 10,
-  followUpMaxChain = 4,
-  replyWatchdogMs = 15000,
   latencyLogPath,
   telemetryEnabled = true,
   localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
@@ -120,33 +114,7 @@ export async function createDotServer({
     },
   })
   const origins = bindOrigins(context)
-  const latencyTelemetry = telemetry
-  let followUpConfig = normalizeFollowUpConfig({
-    followUpHoldSec,
-    followUpThreadId,
-    followUpClaimSec,
-    followUpMaxChain,
-    replyWatchdogMs,
-  })
   let notifyThreadId = defaultNotifyThreadId
-  const applyFollowUpConfig = (patch = {}) => {
-    followUpConfig = normalizeFollowUpConfig({
-      followUpHoldSec: patch.followUpHoldSec ?? followUpConfig.followUpHoldSec,
-      followUpThreadId: patch.followUpThreadId ?? followUpConfig.followUpThreadId,
-      followUpClaimSec: patch.followUpClaimSec ?? followUpConfig.followUpClaimSec,
-      followUpMaxChain: patch.followUpMaxChain ?? followUpConfig.followUpMaxChain,
-      replyWatchdogMs: patch.replyWatchdogMs ?? followUpConfig.watchdogMs,
-    })
-    followUpRelay.setConfig(followUpConfig)
-    return followUpConfig
-  }
-  const followUpRelay = new FollowUpRelay({
-    publishEvent: (event, opts) => mcp.publishEvent(event, opts),
-    claimPage: (args) => compat?.readInboxPage(args),
-    pendingStatus: (requestId) => compat?.pendingStatus(requestId) ?? 'unknown',
-    telemetry: latencyTelemetry,
-    config: followUpConfig,
-  })
   const files = createAttachments({ runner, dir: path.join(path.dirname(store.path), 'attachments'), ...attachmentOptions })
   await files.ready
   compat = new OpenAICompatServer({
@@ -163,8 +131,7 @@ export async function createDotServer({
     port: Number(port),
     replyTimeoutSec: Number(replyTimeoutSec),
     hasActiveSubscriptions: (kind) => mcp.hasActiveSubscriptions(kind),
-    publishEvent: (event, opts) =>
-      followUpRelay.enabled ? followUpRelay.publish(event, opts) : mcp.publishEvent(event, opts),
+    publishEvent: (event, opts) => mcp.publishEvent(event, opts),
     publicBaseUrl,
     instantAck,
     cleanContext,
@@ -275,89 +242,27 @@ export async function createDotServer({
       return result
     },
   }
-  // dot_reply with the opt-in same-turn follow-up relay. The SSE for the
-  // current request is fully finished by compat.reply() before this
-  // wrapper considers holding the MCP HTTP response open. A duplicate
-  // dot_reply returns { ok:true, duplicate:true } from compat and never
-  // opens a hold window (the `next` payload is only attached to the first
-  // accepted reply).
-  const dotReplyWithRelay = async ({ request_id, text, steer_version }, { clientId, signal } = {}) => {
-    const result = await compat.reply(request_id, text, { steer_version })
-    // A retry of an already-accepted dot_reply (upstream hold timed out and
-    // resent the same request_id) is a safe no-op: report success to the
-    // cloud, never write a second copy, never open another hold window.
-    if (result?.idempotent_duplicate) {
-      // The upstream resent this dot_reply, which means it gave up on the
-      // original held HTTP response: kill that (now dead) window so the
-      // next user message can never be routed into a dead connection.
-      followUpRelay.abortWindow(request_id, 'duplicate_retry')
-      return { ok: true, request_id, duplicate: true }
-    }
-    if (!result?.ok || result.duplicate) return result
-    // A claimed follow-up answered with a real dot_reply disarms its
-    // watchdog exactly like progress / chunk / cancel do. Passing clientId
-    // also settles a still-open claim (cloud replied straight to `next`
-    // without calling dot_read_inbox first).
-    followUpRelay.noteProgress(request_id, { clientId })
-    if (!followUpRelay.enabled) return result
-    // compat.reply has already removed the pending entry by now; the
-    // accepted result carries thread_id for exactly this handoff.
-    const threadId = result.thread_id
-    const chainDepth = result.chainDepth ?? 0
-    if (!threadId) return result
-    const ticket = await followUpRelay.wait(request_id, { thread_id: threadId, chainDepth }, { signal, clientId, chainDepth: followUpRelay.depthOf(request_id) ?? chainDepth })
-    if (!ticket) return result
-    return {
-      ...result,
-      follow_up_available: true,
-      next: {
-        request_id: ticket.request_id,
-        thread_id: ticket.thread_id,
-        instruction: NEXT_INSTRUCTION,
-      },
-    }
-  }
   mcp.setTools({
     ...wrappedAlmaTools,
     alma_cancel_watch: gated('alma_cancel_watch', async ({ task_id }) => watcher ? watcher.cancelWatch(task_id) : { ok: false, reason: 'watcher_disabled' }),
     alma_read_message: args => readMessage(runner, args),
-    dot_read_inbox: async (args, { clientId } = {}) => {
-      // One readInboxPage call only: a second call for the claim would drop
-      // the caller's offset/limit paging and could return a different page.
-      const page = compat.readInboxPage(args)
-      if (page?.ok && page?.found) {
-        followUpRelay.claim({ request_id: args?.request_id, thread_id: page.thread_id, clientId })
-      }
-      return page
-    },
+    dot_read_inbox: (args) => compat.readInboxPage(args),
     dot_read_attachment: async (args) => files.read(args),
     dot_retry_reply: async ({ request_id }) => compat.retryDelivery(request_id),
     alma_send_file: gated('alma_send_file', async (args) => {
       if (!args.thread_id) throw new Error('Specify thread_id for the attachment')
       return files.send({ ...args, thread_id: await resolveAuthorizedNotifyThread(args.thread_id) })
     }),
-    dot_cancel_request: async ({ request_id }) => {
-      const result = await compat.cancel(request_id)
-      followUpRelay.noteCancelled(request_id)
-      return result
-    },
+    dot_cancel_request: async ({ request_id }) => compat.cancel(request_id),
     dot_delivery_status: async () => ({
       pending: compat.listPendingDeliveries().map(({ text, ...metadata }) => metadata),
       queued_proactive: proactive.queuedCount(),
       watcher: await watcher?.getWatcherHealth(),
       undelivered_events: (await watcher?.listPendingEvents())?.length ?? 0,
     }),
-    dot_progress: async ({ request_id, text, phase, steer_version }, { clientId } = {}) => {
-      const result = compat.progress(request_id, text, { phase, steer_version })
-      if (result?.ok) followUpRelay.noteProgress(request_id, { clientId })
-      return result
-    },
-    dot_reply_chunk: async (args, { clientId } = {}) => {
-      const result = await compat.chunk(args)
-      if (result?.ok && !result.duplicate) followUpRelay.noteProgress(args?.request_id, { clientId })
-      return result
-    },
-    dot_reply: dotReplyWithRelay,
+    dot_progress: ({ request_id, text, phase, steer_version }) => compat.progress(request_id, text, { phase, steer_version }),
+    dot_reply_chunk: (args) => compat.chunk(args),
+    dot_reply: ({ request_id, text, steer_version }) => compat.reply(request_id, text, { steer_version }),
     dot_message_user: (args) => proactive.sendMessage({ ...args, preferDirectHttp: Boolean(almaApiBase) }),
   })
   await compat.restore({ deferDelivery: true })
@@ -410,9 +315,6 @@ export async function createDotServer({
     dotWebUrl,
     getDisplayName,
     server,
-    followUpRelay,
-    getFollowUpConfig: () => followUpConfig,
-    setFollowUpConfig: (patch = {}) => applyFollowUpConfig(patch),
     setDefaultNotifyThreadId: (value) => { notifyThreadId = typeof value === 'string' ? value : '' },
     getDefaultNotifyThreadId: () => notifyThreadId,
     async listen() {
@@ -431,7 +333,6 @@ export async function createDotServer({
       return this
     },
     async close() {
-      followUpRelay.dispose()
       if (watcher) await watcher.dispose()
       origins.dispose()
       activity.dispose()
@@ -452,5 +353,3 @@ export async function createDotServer({
     },
   }
 }
-
-export { basePathOf, routePath, normalizeFollowUpConfig, FollowUpRelay }

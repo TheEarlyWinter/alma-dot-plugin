@@ -126,11 +126,6 @@ export async function activate(context) {
     dotWebUrl: await context.settings.get('dotWebUrl', 'https://chatgpt.com'),
     defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
     allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
-    followUpHoldSec: Number(await context.settings.get('followUpHoldSec', 0)),
-    followUpThreadId: await context.settings.get('followUpThreadId', ''),
-    followUpClaimSec: Number(await context.settings.get('followUpClaimSec', 10)),
-    followUpMaxChain: Number(await context.settings.get('followUpMaxChain', 4)),
-    replyWatchdogMs: Number(await context.settings.get('replyWatchdogMs', 15000)),
     almaApiBase,
   }
   const runner = createAlmaRunner()
@@ -225,20 +220,7 @@ export async function activate(context) {
   })
   const commandPanel = context.commands.register('openPanel', async () => panel.show())
 
-  // Live settings: follow-up relay knobs and the default notify target can
-  // be flipped without restarting the plugin or dropping the tunnel.
-  // The Alma host fires one event per changed key in the shape
-  // { key, oldValue, newValue }; older/other hosts may pass a plain
-  // key->value map instead. Accept both, and always read the freshest
-  // value back through settings.get so a stale event payload can never
-  // resurrect a superseded value.
-  const LIVE_SETTING_KEYS = [
-    ['followUpHoldSec', 0, (patch, value) => { patch.followUpHoldSec = Number(value) }],
-    ['followUpThreadId', '', (patch, value) => { patch.followUpThreadId = value }],
-    ['followUpClaimSec', 10, (patch, value) => { patch.followUpClaimSec = Number(value) }],
-    ['followUpMaxChain', 4, (patch, value) => { patch.followUpMaxChain = Number(value) }],
-    ['replyWatchdogMs', 15000, (patch, value) => { patch.replyWatchdogMs = Number(value) }],
-  ]
+  // Live default notification target can be changed without restarting.
   const onSettingsChange = typeof context.settings?.onDidChange === 'function'
     ? context.settings.onDidChange(async (event) => {
         try {
@@ -247,11 +229,6 @@ export async function activate(context) {
             if (typeof event.key === 'string') changed.add(event.key)
             else for (const key of Object.keys(event)) changed.add(key)
           }
-          const patch = {}
-          for (const [key, fallback, apply] of LIVE_SETTING_KEYS) {
-            if (changed.has(key)) apply(patch, await context.settings.get(key, fallback))
-          }
-          if (Object.keys(patch).length) server.setFollowUpConfig(patch)
           if (changed.has('defaultNotifyThreadId')) {
             server.setDefaultNotifyThreadId(await context.settings.get('defaultNotifyThreadId', ''))
           }

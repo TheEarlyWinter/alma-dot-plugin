@@ -1054,16 +1054,6 @@ export class OpenAICompatServer {
       .map((entry) => buildInboxSummary(entry))
   }
 
-  // Minimal status probe for the follow-up relay's fallback guards. Never
-  // returns text, only the lifecycle state of one request id.
-  pendingStatus(requestId) {
-    if (this.#cancelledIds.has(requestId)) return 'cancelled'
-    const entry = this.#pending.get(requestId)
-    if (entry && entry.status === 'pending') return 'pending'
-    if (this.#deliveries.has(requestId) || this.#answeredIds.has(requestId)) return 'replied'
-    return 'unknown'
-  }
-
   readInboxPage(args = {}) {
     const params = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
     if (params.request_id !== undefined) {
