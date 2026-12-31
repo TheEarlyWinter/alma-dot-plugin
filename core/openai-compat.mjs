@@ -70,7 +70,7 @@ function sseChunk(id, model, content, finishReason = null) {
   })}\n\n`
 }
 
-function sseReasoningChunk(id, model, reasoningContent, statusText = null) {
+function sseReasoningChunk(id, model, reasoningContent) {
   return `data: ${JSON.stringify({
     id,
     object: 'chat.completion.chunk',
@@ -81,7 +81,6 @@ function sseReasoningChunk(id, model, reasoningContent, statusText = null) {
       delta: {
         role: 'assistant',
         ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
-        ...(statusText ? { alma_status: statusText } : {}),
       },
       finish_reason: null,
     }],
@@ -591,8 +590,7 @@ export class OpenAICompatServer {
             const ackLine = viaSteerHold
               ? '已转交当前 ChatGPT Dot 对话，等待续答…\n'
               : `已送达 ChatGPT Dot（${Math.max(1, Date.now() - dispatchStartedAt)}ms），等待云端唤醒回复…\n`
-            const ackStatus = viaSteerHold ? '已转交当前对话，等待续答…' : '已收到，正在看消息…'
-            if (!safeWrite(entry.streamResponse, sseReasoningChunk(id, model, ackLine, ackStatus))) {
+            if (!safeWrite(entry.streamResponse, sseReasoningChunk(id, model, ackLine))) {
               this.#detach(requestId, 'client_disconnected')
             }
           }
@@ -1194,7 +1192,7 @@ export class OpenAICompatServer {
     const label = '已收到你的补充要求，正转告云端…'
     this.#emitActivity('status', { requestId: entry.request_id, threadId, label })
     if (!entry.detached && entry.streamResponse && !isResponseDead(entry.streamResponse) && entry.flow.parts.length === 0) {
-      safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, `[插话] ${label}\n`, label))
+      safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, `[插话] ${label}\n`))
     }
     await this.#storeAdapter.upsert(serializePendingRecord(entry))
     return { ...result, request_id: entry.request_id }
@@ -1210,7 +1208,7 @@ export class OpenAICompatServer {
     entry.flow.progress = clean
     this.sessions.changed()
     if (entry.flow.parts.length > 0) return true
-    if (!safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, reasoning ? `[动态] ${clean}\n` : '', clean))) {
+    if (!safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, reasoning ? `[动态] ${clean}\n` : ''))) {
       this.#detach(requestId, 'client_disconnected')
       return false
     }
@@ -1238,7 +1236,7 @@ export class OpenAICompatServer {
     const stream = entry.streamResponse
     // Do not inject reasoning_content after body paragraphs have started streaming.
     if (!entry.detached && stream && !isResponseDead(stream) && entry.flow.parts.length === 0) {
-      if (!safeWrite(stream, sseReasoningChunk(entry.completionId, entry.model, `[进度] ${progress}\n`, progress))) {
+      if (!safeWrite(stream, sseReasoningChunk(entry.completionId, entry.model, `[进度] ${progress}\n`))) {
         this.#detach(requestId, 'client_disconnected')
       }
     }
