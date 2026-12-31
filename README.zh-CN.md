@@ -102,7 +102,7 @@ curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.0","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.1","toolCount":24}
 ```
 
 ### 3. 配置公网反代 / 隧道（严格路径白名单）
@@ -223,7 +223,11 @@ alma bot create "ChatGPT Dot" \
 | `instantAck` | `true` | 流式回复中在 webhook 送达 OpenAI 后立即输出可折叠状态提示（`reasoning_content`），减少空等感。 |
 | `defaultNotifyThreadId` | `""` | `alma_thread_notify` 省略 `thread_id` 时使用的默认线程。 |
 | `allowedNotifyThreadIds` | `[]` | 兼容旧设置，仅用首项作为备用目标。 |
+| `quickFollowUpSeconds` | `90` | 同回合快速追问挂起秒数（`0–105`，默认 `90`）。仅当同时配置了有效 `quickFollowUpThreadId` 且大于 `0` 时启用；支持热更新，无需重启。 |
+| `quickFollowUpThreadId` | `""` | 显式启用快速追问窗口的单个 Alma 线程 ID；留空则全部聊天默认关闭，其他线程不受影响。 |
 | `enabled` | `true` | 是否启用本地 Provider 与完工监听器。 |
+
+**同回合快速追问窗口（`quickFollowUpSeconds` / `quickFollowUpThreadId`）**：默认关闭（`quickFollowUpThreadId` 为空）。启用后，每一轮本地回复仍立即正常结束 SSE，不转圈、不锁普通聊天框；仅挂起已送达回复的 MCP 响应最多 90 秒，在同一线程收到真正相邻的纯文本下一句时，沿用同一云端 `request_id` 与严格递增的 `steer_version` 通过真实 `steering_required` 交出补充。其他线程、带附件/图片、超长/截断、分支重生成或并发请求均直接走普通 webhook；一旦已通过 `steering_required` 交出，绝不因静默、连接不确定或重启而重复补发 webhook（杜绝写操作重复执行），超时未确认时明确提示用户并安全结束本轮。
 
 显式指定 `thread_id` 可以通知任意有效 Alma 线程。任务通知应传来源 ID。省略时使用配置的默认目标、旧名单首项或唯一已知 Dot 线程，存在歧义时拒绝发送。长通知自动分段。重试请复用 `idempotency_key`。
 
@@ -278,6 +282,7 @@ alma-dot-plugin/
 │   ├── server.mjs            # 本地回环 HTTP 服务（/v1/*、/oauth/*、/.well-known/*、/mcp）
 │   ├── mcp-oauth.mjs         # OAuth 2.1（PKCE/DCR/RFC 9207）+ MCP 2025-06-18 + MCP Events
 │   ├── openai-compat.mjs     # OpenAI 兼容 SSE/JSON 桥接与断流迟到回复续接
+│   ├── quick-followup.mjs    # 显式启用的单线程云端 steering_required 快速追问桥接（默认关闭）
 │   ├── chat-attachments.mjs  # 入站图文附件提取与局部坏图降级
 │   ├── chat-history.mjs      # 无损上下文切片、截断标记与收件箱分页
 │   ├── chat-pending.mjs      # 待回复请求持久化与重启恢复队列
@@ -306,7 +311,7 @@ alma-dot-plugin/
 npm test
 ```
 
-内置 **104 项全离线自动化测试**（7 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`jobs`、`v040`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、标准 Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试，以及插件完整激活/释放生命周期。ChatGPT Dot 事件继续使用普通 webhook 投递路径。
+内置全离线自动化测试（8 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`jobs`、`quick-followup`、`v040`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、标准 Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试、插件完整激活/释放生命周期，以及同回合 `steering_required` 快速追问桥接。未启用或旁路条件下，ChatGPT Dot 事件继续使用普通 webhook 投递路径。
 
 
 ---

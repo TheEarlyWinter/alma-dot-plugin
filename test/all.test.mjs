@@ -639,8 +639,8 @@ test('v0.4.0 exposes all 24 MCP tools and serves read-only & proactive tools', a
   const { token } = await seedClient(server, { subscription: false })
   const health = await fetch(`${server.baseUrl}/health`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.0', toolCount: 24 })
-  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.0' })
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.1', toolCount: 24 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.1' })
 
   const { tools } = resultOf(await mcp(server, token, 'tools/list'))
   assert.equal(tools.length, 24)

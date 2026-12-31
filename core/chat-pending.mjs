@@ -88,6 +88,7 @@ export function serializePendingRecord(entry) {
     ...(entry.thread_id ? { thread_id: entry.thread_id } : {}),
     status: 'pending',
     webhook_confirmed: entry.webhookConfirmed === true,
+    ...(entry.handoffMode ? { handoff_mode: entry.handoffMode } : {}),
     detached: Boolean(entry.detached),
     ...(entry.detached_at ? { detached_at: entry.detached_at } : {}),
     ...(entry.disconnect_reason ? { disconnect_reason: entry.disconnect_reason } : {}),

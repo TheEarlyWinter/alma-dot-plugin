@@ -102,7 +102,7 @@ Verify local loopback health:
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.0","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.1","toolCount":24}
 ```
 
 ### 3. Expose ONLY the Public OAuth / MCP Paths (Port 443)
@@ -227,7 +227,11 @@ Set `no_context: false` only if the notice should be available on the next model
 | `instantAck` | `true` | Emit an immediate collapsible `reasoning_content` status update in streaming replies once the webhook reaches OpenAI. |
 | `defaultNotifyThreadId` | `""` | Default Alma thread when `alma_thread_notify` omits `thread_id`. |
 | `allowedNotifyThreadIds` | `[]` | Legacy fallback targets. Only the first entry is used. |
+| `quickFollowUpSeconds` | `90` | Hold window in seconds (`0–105`, default `90`) for reusing the cloud Dot turn on consecutive plain-text follow-ups in `quickFollowUpThreadId`. Set to `0` or leave `quickFollowUpThreadId` empty to disable. Live-configurable without restart. |
+| `quickFollowUpThreadId` | `""` | Opt-in Alma thread ID for the quick follow-up hold window. Empty disables the feature for all chats. Other threads are never intercepted or affected. |
 | `enabled` | `true` | Enable or disable the local provider and completion watcher. |
+
+**Quick follow-up window (`quickFollowUpSeconds` / `quickFollowUpThreadId`)**: Disabled by default until an explicit `quickFollowUpThreadId` is configured. Each Alma reply still ends its SSE stream immediately so the chat box stays unlocked; only the MCP tool response stays open briefly (up to 90s by default) to pass a consecutive plain-text follow-up on the same cloud `request_id` via `steering_required` with monotonically incrementing `steer_version`. Attachments, images, non-adjacent edits/regenerations, concurrent requests, or other threads immediately bypass to the normal webhook path. Once a follow-up is handed off via `steering_required`, the bridge never auto-resends a duplicate webhook (avoiding repeated side effects); if unconfirmed within the pickup watchdog, the turn ends cleanly with a clear notice.
 
 An explicit `thread_id` can target any valid Alma thread. Pass the origin for task notices. Omission uses the configured default, the first legacy entry, or the sole known Dot thread. Ambiguous destinations are rejected. Long notices are split automatically. Reuse `idempotency_key` on retries.
 
@@ -283,6 +287,7 @@ alma-dot-plugin/
 │   ├── server.mjs            # Loopback HTTP server routing /v1/*, /oauth/*, /.well-known/*, /mcp
 │   ├── mcp-oauth.mjs         # OAuth 2.1 (PKCE/DCR/RFC 9207) + MCP 2025-06-18 + MCP Events
 │   ├── openai-compat.mjs     # OpenAI-compatible SSE/JSON chat bridge & detached reply recovery
+│   ├── quick-followup.mjs    # Opt-in same-turn cloud steering_required follow-up bridge (default off)
 │   ├── chat-attachments.mjs  # Inbound chat image/file extraction & partial-failure tolerance
 │   ├── chat-history.mjs      # Lossless context slicing, truncation markers & inbox paging helpers
 │   ├── chat-pending.mjs      # Persistent pending-chat store & restart recovery queue
@@ -311,7 +316,7 @@ alma-dot-plugin/
 npm test
 ```
 
-All **104 offline tests** run with zero external dependencies across 7 test files (`all`, `chat`, `cli`, `events`, `files`, `jobs`, `v040`). They cover OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, standard webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, and plugin activation/disposal. ChatGPT Dot events use the ordinary webhook delivery path.
+All offline tests run with zero external dependencies across 8 test files (`all`, `chat`, `cli`, `events`, `files`, `jobs`, `quick-followup`, `v040`). They cover OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, standard webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, plugin activation/disposal, and the opt-in quick follow-up `steering_required` bridge. ChatGPT Dot events use the ordinary webhook delivery path whenever quick follow-up is disabled or bypassed.
 
 
 ---

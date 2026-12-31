@@ -118,6 +118,9 @@ function friendlyErrorText(errorCode) {
   if (errorCode === 'cancelled') {
     return '这条 ChatGPT Dot 请求已取消。'
   }
+  if (errorCode === 'followup_unconfirmed') {
+    return '这条补充消息尚未收到 ChatGPT Dot 确认回复（为避免重复执行操作，未自动重发）。请确认云端状态后再继续或手动重发。'
+  }
   return `ChatGPT Dot 暂时没有返回回复（${errorCode}）。请检查 Dot 状态并重试。`
 }
 
@@ -194,6 +197,10 @@ export class OpenAICompatServer {
     detachedTtlMs = 0,
     continuity = null,
     onActivity = null,
+    isManagedSteerLocal = null,
+    overlaySessionStatus = null,
+    onControl = null,
+    onCancel = null,
   }) {
     this.apiKey = apiKey
     this.port = port
@@ -223,6 +230,10 @@ export class OpenAICompatServer {
     this.detachedTtlMs = Number.isFinite(Number(detachedTtlMs)) && Number(detachedTtlMs) > 0 ? Number(detachedTtlMs) : 0
     this.continuity = continuity || null
     this.onActivity = typeof onActivity === 'function' ? onActivity : null
+    this.isManagedSteerLocal = typeof isManagedSteerLocal === 'function' ? isManagedSteerLocal : null
+    this.overlaySessionStatus = typeof overlaySessionStatus === 'function' ? overlaySessionStatus : null
+    this.onControl = typeof onControl === 'function' ? onControl : null
+    this.onCancel = typeof onCancel === 'function' ? onCancel : null
   }
 
   #emitActivity(kind, payload) {
@@ -311,6 +322,7 @@ export class OpenAICompatServer {
       if (this.#closed) return
       if (this.#pending.get(entry.request_id) === entry && entry.status === 'pending') {
         this.#finish(entry.request_id, { error: 'timeout' })
+        try { this.onCancel?.(entry.request_id, 'timeout') } catch {}
       }
     })
   }
@@ -559,6 +571,7 @@ export class OpenAICompatServer {
             this.#finish(requestId, { error: 'webhook_delivery_failed' })
             return
           }
+          const viaSteerHold = Array.isArray(results) && results.some((r) => r?.ok && r?.via === 'steer_hold')
           if (!this.#closed && this.#pending.get(requestId) === entry && entry.status === 'pending') {
             entry.webhookConfirmed = true
             if (entry.flow.phase === 'queued') {
@@ -575,8 +588,11 @@ export class OpenAICompatServer {
             entry.streamResponse &&
             !isResponseDead(entry.streamResponse)
           ) {
-            const rttMs = Math.max(1, Date.now() - dispatchStartedAt)
-            if (!safeWrite(entry.streamResponse, sseReasoningChunk(id, model, `已送达 ChatGPT Dot（${rttMs}ms），等待云端唤醒回复…\n`, '已收到，正在看消息…'))) {
+            const ackLine = viaSteerHold
+              ? '已转交当前 ChatGPT Dot 对话，等待续答…\n'
+              : `已送达 ChatGPT Dot（${Math.max(1, Date.now() - dispatchStartedAt)}ms），等待云端唤醒回复…\n`
+            const ackStatus = viaSteerHold ? '已转交当前对话，等待续答…' : '已收到，正在看消息…'
+            if (!safeWrite(entry.streamResponse, sseReasoningChunk(id, model, ackLine, ackStatus))) {
               this.#detach(requestId, 'client_disconnected')
             }
           }
@@ -942,6 +958,13 @@ export class OpenAICompatServer {
       if (this.#pending.has(requestId) || this.#deliveries.has(requestId)) continue
 
       if (raw.status === 'pending') {
+        // A quick follow-up request already handed off via steering_required must never
+        // be treated as an unpublished webhook after restart (prevents duplicate side effects).
+        if (raw.handoff_mode === 'steer_hold') {
+          await this.#storeAdapter.remove(requestId)
+          stats.expired_pending++
+          continue
+        }
         const timeoutAt = typeof raw.timeout_at === 'number' && Number.isFinite(raw.timeout_at)
           ? raw.timeout_at
           : this.replyTimeoutSec != null
@@ -1050,7 +1073,7 @@ export class OpenAICompatServer {
   readInbox() {
     this.#pruneExpiredDetached()
     return [...this.#pending.values()]
-      .filter((entry) => entry.status === 'pending')
+      .filter((entry) => entry.status === 'pending' && !this.isManagedSteerLocal?.(entry.request_id))
       .map((entry) => buildInboxSummary(entry))
   }
 
@@ -1059,6 +1082,9 @@ export class OpenAICompatServer {
     if (params.request_id !== undefined) {
       if (!isSafeRequestId(params.request_id)) {
         return { ok: false, found: false, reason: 'invalid_request_id' }
+      }
+      if (this.isManagedSteerLocal?.(params.request_id)) {
+        return { ok: false, found: false, reason: 'request_not_found', request_id: params.request_id }
       }
       const paging = parsePaginationArgs(params, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT)
       if (!paging.ok) return { ok: false, found: false, reason: paging.reason }
@@ -1127,12 +1153,17 @@ export class OpenAICompatServer {
 
   chatStatus() {
     return this.sessions.list(this.#pending.values()).map(item => {
+      const overlaid = this.overlaySessionStatus ? this.overlaySessionStatus(item) : item
       const record = this.#deliveries.get(item.request_id)
-      return record ? { ...item, delivery: record.status } : item
+      return record ? { ...overlaid, delivery: record.status } : overlaid
     })
   }
 
   async control({ request_id: id, thread_id: thread, action, text, steer_version: version }) {
+    if (this.onControl) {
+      const intercepted = await this.onControl({ request_id: id, thread_id: thread, action, text, steer_version: version })
+      if (intercepted) return intercepted
+    }
     const entry = this.#pending.get(id)
     if (!entry || !entry.thread_id || entry.thread_id !== thread) return { ok: false, reason: 'target_unavailable' }
     if (action === 'cancel') return this.cancel(id)
@@ -1152,7 +1183,12 @@ export class OpenAICompatServer {
     const active = [...this.#pending.values()].filter((e) => e.status === 'pending' && !e.detached && e.thread_id === threadId)
     if (active.length !== 1) return { ok: false, reason: active.length ? 'ambiguous_active_request' : 'no_active_request' }
     const entry = active[0]
-    const result = queueSteer(entry.flow, text, entry.flow.steers.length)
+    let result
+    if (this.onControl) {
+      const overlaid = this.overlaySessionStatus ? this.overlaySessionStatus(this.sessions.snapshot(entry)) : this.sessions.snapshot(entry)
+      result = await this.onControl({ request_id: entry.request_id, thread_id: threadId, action: 'steer', text, steer_version: overlaid.steer_version })
+    }
+    if (!result) result = queueSteer(entry.flow, text, entry.flow.steers.length)
     if (!result.ok) return result
     this.sessions.changed()
     const label = '已收到你的补充要求，正转告云端…'
@@ -1355,6 +1391,7 @@ export class OpenAICompatServer {
     if (entry && entry.status === 'pending') {
       this.#rememberCancelled(requestId)
       this.#finish(requestId, { error: 'cancelled', status: 'cancelled', cancel_reason: reason })
+      try { this.onCancel?.(requestId) } catch {}
       await this.#storeAdapter.flush()
       return { ok: true, request_id: requestId, status: 'cancelled', reason }
     }
@@ -1383,6 +1420,60 @@ export class OpenAICompatServer {
 
   pendingCount() {
     return this.#pending.size
+  }
+
+  isPending(requestId) {
+    const entry = this.#pending.get(requestId)
+    return Boolean(entry && entry.status === 'pending')
+  }
+
+  pendingCountForThread(threadId) {
+    if (!threadId) return 0
+    let count = 0
+    for (const entry of this.#pending.values()) {
+      if (entry.status === 'pending' && entry.thread_id === threadId) count++
+    }
+    return count
+  }
+
+  getPendingMeta(requestId) {
+    const entry = this.#pending.get(requestId)
+    if (!entry || entry.status !== 'pending') return null
+    return {
+      request_id: entry.request_id,
+      thread_id: entry.thread_id,
+      text: entry.text,
+      history: entry.history,
+      partsCount: entry.flow.parts.length,
+      partsPrefix: entry.flow.parts.join(''),
+      flow: { steers: entry.flow.steers.slice(), acknowledged: entry.flow.acknowledged },
+    }
+  }
+
+  async commitSteerHandoff(requestId) {
+    const entry = this.#pending.get(requestId)
+    if (!entry || entry.status !== 'pending') return false
+    entry.webhookConfirmed = true
+    entry.handoffMode = 'steer_hold'
+    await this.#storeAdapter.upsert(serializePendingRecord(entry))
+    return this.#pending.get(requestId) === entry && entry.status === 'pending'
+  }
+
+  async revertSteerHandoff(requestId) {
+    const entry = this.#pending.get(requestId)
+    if (!entry || entry.status !== 'pending') return false
+    entry.webhookConfirmed = false
+    entry.handoffMode = null
+    await this.#storeAdapter.upsert(serializePendingRecord(entry))
+    return true
+  }
+
+  async fail(requestId, errorCode = 'followup_unconfirmed') {
+    const entry = this.#pending.get(requestId)
+    if (!entry || entry.status !== 'pending') return false
+    this.#finish(requestId, { error: errorCode, status: 'failed' })
+    await this.#storeAdapter.flush()
+    return true
   }
 
   async flush() {

@@ -456,7 +456,7 @@ export class McpOAuthService {
     })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
-      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.4.0' }, instructions: this.instructions }))
+      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.4.1' }, instructions: this.instructions }))
     }
     if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))
@@ -468,6 +468,7 @@ export class McpOAuthService {
           this.onToolCall({
             toolName: params.name,
             requestId: typeof params.arguments?.request_id === 'string' ? params.arguments.request_id : undefined,
+            clientId: client.clientId,
             args: params.arguments || {},
           })
         } catch {}

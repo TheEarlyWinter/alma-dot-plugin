@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -112,6 +112,18 @@
           "items": { "type": "string" },
           "default": [],
           "description": "Legacy fallback targets. The first is used when no default is configured. Explicit thread IDs are not restricted by this list."
+        },
+        "quickFollowUpSeconds": {
+          "type": "number",
+          "default": 90,
+          "minimum": 0,
+          "maximum": 105,
+          "description": "Hold window in seconds (0–105, default 90) for reusing the cloud Dot turn on consecutive plain-text follow-ups in quickFollowUpThreadId. Set to 0 or leave quickFollowUpThreadId empty to disable."
+        },
+        "quickFollowUpThreadId": {
+          "type": "string",
+          "default": "",
+          "description": "Opt-in Alma thread ID for the quick follow-up hold window. Empty disables the feature for all chats."
         },
         "enabled": {
           "type": "boolean",

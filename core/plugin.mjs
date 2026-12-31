@@ -126,6 +126,8 @@ export async function activate(context) {
     dotWebUrl: await context.settings.get('dotWebUrl', 'https://chatgpt.com'),
     defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
     allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
+    quickFollowUpSeconds: Number(await context.settings.get('quickFollowUpSeconds', 90)),
+    quickFollowUpThreadId: await context.settings.get('quickFollowUpThreadId', ''),
     almaApiBase,
   }
   const runner = createAlmaRunner()
@@ -231,6 +233,16 @@ export async function activate(context) {
           }
           if (changed.has('defaultNotifyThreadId')) {
             server.setDefaultNotifyThreadId(await context.settings.get('defaultNotifyThreadId', ''))
+          }
+          if (changed.has('quickFollowUpSeconds') || changed.has('quickFollowUpThreadId')) {
+            const patch = {}
+            if (changed.has('quickFollowUpSeconds')) {
+              patch.quickFollowUpSeconds = Number(await context.settings.get('quickFollowUpSeconds', 90))
+            }
+            if (changed.has('quickFollowUpThreadId')) {
+              patch.quickFollowUpThreadId = await context.settings.get('quickFollowUpThreadId', '')
+            }
+            server.setQuickFollowUpConfig(patch)
           }
         } catch {}
       })

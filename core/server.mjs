@@ -14,6 +14,7 @@ import { LatencyLogger } from './telemetry.mjs'
 import { ActivityTracker } from './activity.mjs'
 import { ContinuityManager } from './continuity.mjs'
 import { ApprovalGate, ProactiveMessenger } from './proactive.mjs'
+import { QuickFollowUpBridge, isOfficialChatSubscription } from './quick-followup.mjs'
 import { destroyWebhookAgent } from './webhook.mjs'
 
 function loopbackHost(host) { return ['127.0.0.1', '::1', 'localhost'].includes(String(host).replace(/^\[|\]$/g, '').toLowerCase()) }
@@ -50,6 +51,10 @@ export async function createDotServer({
   almaApiBase = null,
   defaultNotifyThreadId = '',
   allowedNotifyThreadIds = [],
+  quickFollowUpSeconds = 90,
+  quickFollowUpThreadId = '',
+  quickFollowUpMaxChain = 8,
+  quickFollowUpPickupTimeoutMs = 60000,
   latencyLogPath,
   telemetryEnabled = true,
   localApiKey = process.env.ALMA_DOT_LOCAL_API_KEY || crypto.randomBytes(32).toString('base64url'),
@@ -75,6 +80,7 @@ export async function createDotServer({
   let watcher
   let compat
   let proactive
+  let quickFollowUp
   const continuity = new ContinuityManager({
     store,
     almaApiBase: almaApiBase || '',
@@ -106,7 +112,9 @@ export async function createDotServer({
     webhookTransport,
     callbackValidator,
     telemetry,
-    onToolCall: ({ toolName, requestId }) => {
+    onToolCall: ({ toolName, requestId, clientId, args }) => {
+      const toolThreadId = typeof args?.thread_id === 'string' && args.thread_id.trim() ? args.thread_id.trim() : undefined
+      quickFollowUp?.noteClientToolActivity(clientId, toolName, requestId, toolThreadId)
       const hit = activity.markToolCall({ toolName, requestId })
       if (hit?.requestId && hit.label && toolName !== 'dot_progress' && toolName !== 'dot_reply' && toolName !== 'dot_reply_chunk') {
         compat?.emitLiveStatus(hit.requestId, hit.label)
@@ -117,6 +125,36 @@ export async function createDotServer({
   let notifyThreadId = defaultNotifyThreadId
   const files = createAttachments({ runner, dir: path.join(path.dirname(store.path), 'attachments'), ...attachmentOptions })
   await files.ready
+  const verifySoleOfficialClient = async (expectedClientId = null, expectedSubId = null) => {
+    const subs = await mcp.activeSubscriptions('chat')
+    if (subs.length !== 1) return { ok: false, reason: 'subscription_count' }
+    const [sub] = subs
+    if (!isOfficialChatSubscription(sub)) return { ok: false, reason: 'not_official_subscription' }
+    if (expectedClientId && sub.clientId !== expectedClientId) return { ok: false, reason: 'client_mismatch' }
+    if (expectedSubId && sub.id !== expectedSubId) return { ok: false, reason: 'subscription_mismatch' }
+    const bound = await store.read((s) => Boolean(sub.clientId) &&
+      Object.hasOwn(s.clients || {}, sub.clientId) &&
+      s.clients[sub.clientId]?.clientId === sub.clientId)
+    if (!bound) return { ok: false, reason: 'client_unbound' }
+    return { ok: true, clientId: sub.clientId, subscriptionId: sub.id }
+  }
+  const publishChatEvent = async (event, opts) => {
+    const results = await mcp.publishEvent(event, opts)
+    if (event?.kind === 'chat' && Array.isArray(results)) {
+      const okResults = results.filter((r) => r?.ok && typeof r.id === 'string')
+      if (okResults.length === 1) {
+        const subs = await mcp.activeSubscriptions('chat')
+        const deliveredSub = subs.length === 1 && subs[0]?.id === okResults[0].id ? subs[0] : null
+        if (deliveredSub && isOfficialChatSubscription(deliveredSub)) {
+          quickFollowUp?.recordTurnSubscription(event.request_id, {
+            subscriptionId: deliveredSub.id,
+            clientId: deliveredSub.clientId,
+          })
+        }
+      }
+    }
+    return results
+  }
   compat = new OpenAICompatServer({
     store,
     origins,
@@ -131,13 +169,17 @@ export async function createDotServer({
     port: Number(port),
     replyTimeoutSec: Number(replyTimeoutSec),
     hasActiveSubscriptions: (kind) => mcp.hasActiveSubscriptions(kind),
-    publishEvent: (event, opts) => mcp.publishEvent(event, opts),
+    publishEvent: (event, opts) => quickFollowUp ? quickFollowUp.interceptPublishEvent(event, opts) : publishChatEvent(event, opts),
     publicBaseUrl,
     instantAck,
     cleanContext,
     smoothStream,
     detachedTtlMs,
     continuity,
+    isManagedSteerLocal: (requestId) => quickFollowUp?.isManagedLocalId(requestId) || false,
+    overlaySessionStatus: (item) => quickFollowUp ? quickFollowUp.overlaySessionStatus(item) : item,
+    onControl: (msg) => quickFollowUp ? quickFollowUp.handleLocalControl(msg) : null,
+    onCancel: (requestId, reason) => quickFollowUp?.noteLocalCancelled(requestId, reason),
     onActivity: (kind, payload) => {
       if (kind === 'start') activity.start(payload.requestId, { threadId: payload.threadId })
       else if (kind === 'accepted') activity.markAccepted(payload.requestId)
@@ -152,6 +194,18 @@ export async function createDotServer({
       }
     },
     telemetry,
+  })
+  quickFollowUp = new QuickFollowUpBridge({
+    publishEvent: publishChatEvent,
+    verifySoleOfficialClient,
+    compat,
+    telemetry,
+    config: {
+      quickFollowUpSeconds,
+      quickFollowUpThreadId,
+      quickFollowUpMaxChain,
+      quickFollowUpPickupTimeoutMs,
+    },
   })
   if (watch) {
     watcher = new CompletionWatcher({
@@ -253,23 +307,23 @@ export async function createDotServer({
       if (!args.thread_id) throw new Error('Specify thread_id for the attachment')
       return files.send({ ...args, thread_id: await resolveAuthorizedNotifyThread(args.thread_id) })
     }),
-    dot_cancel_request: async ({ request_id }) => compat.cancel(request_id),
+    dot_cancel_request: async (args, ctx) => quickFollowUp.handleDotCancel(args, ctx),
     dot_delivery_status: async () => ({
       pending: compat.listPendingDeliveries().map(({ text, ...metadata }) => metadata),
       queued_proactive: proactive.queuedCount(),
       watcher: await watcher?.getWatcherHealth(),
       undelivered_events: (await watcher?.listPendingEvents())?.length ?? 0,
     }),
-    dot_progress: ({ request_id, text, phase, steer_version }) => compat.progress(request_id, text, { phase, steer_version }),
-    dot_reply_chunk: (args) => compat.chunk(args),
-    dot_reply: ({ request_id, text, steer_version }) => compat.reply(request_id, text, { steer_version }),
+    dot_progress: (args, ctx) => quickFollowUp.handleDotProgress(args, ctx),
+    dot_reply_chunk: (args, ctx) => quickFollowUp.handleDotReplyChunk(args, ctx),
+    dot_reply: (args, ctx) => quickFollowUp.handleDotReply(args, ctx),
     dot_message_user: (args) => proactive.sendMessage({ ...args, preferDirectHttp: Boolean(almaApiBase) }),
   })
   await compat.restore({ deferDelivery: true })
   const server = http.createServer(async (req, res) => {
     let pathname = '/'
     try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
-    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.0', toolCount: Object.keys(mcp.tools).length })
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.1', toolCount: Object.keys(mcp.tools).length })
     if (pathname.startsWith('/v1/')) {
       if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
         return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })
@@ -312,11 +366,14 @@ export async function createDotServer({
     continuity,
     proactive,
     approval,
+    quickFollowUp,
     dotWebUrl,
     getDisplayName,
     server,
     setDefaultNotifyThreadId: (value) => { notifyThreadId = typeof value === 'string' ? value : '' },
     getDefaultNotifyThreadId: () => notifyThreadId,
+    setQuickFollowUpConfig: (patch = {}) => quickFollowUp.setConfig(patch),
+    getQuickFollowUpConfig: () => quickFollowUp.getConfig(),
     async listen() {
       if (listening) return this
       await new Promise((resolve, reject) => {
@@ -333,6 +390,7 @@ export async function createDotServer({
       return this
     },
     async close() {
+      quickFollowUp.dispose()
       if (watcher) await watcher.dispose()
       origins.dispose()
       activity.dispose()

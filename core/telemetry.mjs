@@ -9,7 +9,7 @@ const ALLOWED_KEYS = [
   'elapsed_since_webhook_done_ms', 'first_mcp_ms', 'total_ms',
   'http_status', 'delivered_count', 'rpc_method', 'tool_name',
   'sequence', 'progress_count', 'first_body_ms', 'context_removed', 'text_length', 'status', 'ok', 'error',
-  'hold_ms', 'hold_outcome', 'relay_outcome', 'chain_depth',
+  'hold_ms', 'hold_outcome', 'relay_outcome', 'chain_depth', 'steer_version', 'pickup_ms',
 ]
 
 function roundMs(value) {
