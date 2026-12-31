@@ -2,7 +2,9 @@ import { countMediaParts, stripBase64FromText } from './chat-attachments.mjs'
 
 export const EVENT_TEXT_MAX = 12000
 export const EVENT_RECENT_MAX = 16000
+export const EVENT_RECENT_SHORT_MAX = 6000
 export const EVENT_RECENT_MESSAGE_MAX = 6000
+export const EVENT_RECENT_SHORT_MESSAGE_MAX = 1800
 export const EVENT_RECENT_COUNT = 8
 export const EVENT_ATTACHMENTS_MAX = 20
 export const DEFAULT_PAGE_LIMIT = 12000
@@ -11,6 +13,7 @@ export const DEFAULT_INBOX_LIST_LIMIT = 20
 export const MAX_INBOX_LIST_LIMIT = 100
 
 const TRUNCATION_MARKER = '...[truncated]'
+const THREAD_NOTICE_PREFIX = '[Thread notice — posted by an outside process with `alma thread notify`, not typed by the user]'
 
 export const DOT_READ_INBOX_SCHEMA = {
   type: 'object',
@@ -84,6 +87,12 @@ export function cleanAlmaTurns(messages) {
   return messages.map(message => {
     if (message?.role !== 'user') return message
     const text = messageText(message.content)
+    // Alma wraps assistant proactive notices (`alma thread notify` without --no-context) as a
+    // user message prefixed with THREAD_NOTICE_PREFIX. Restore them as natural assistant turns.
+    if (text.startsWith(THREAD_NOTICE_PREFIX)) {
+      const restored = text.slice(THREAD_NOTICE_PREFIX.length).replace(/^\r?\n\r?\n/, '').trim()
+      if (restored) return { ...message, role: 'assistant', content: restored }
+    }
     if (!text.startsWith('[Context: <reminder>Authoritative Local DateTime: ')) return message
     const boundary = /\r?\n\[Message sent-at: \d{4}-\d\d-\d\d[^\r\n\]]{1,240}\](?:\r?\n|$)/.exec(text)
     if (!boundary) return message
@@ -240,6 +249,9 @@ export function buildRecentPreview(
 export function buildChatEvent({
   requestId,
   threadId,
+  threadTitle,
+  isBotDm = false,
+  crossThreadContext = '',
   text,
   history,
   attachments = [],
@@ -254,11 +266,14 @@ export function buildChatEvent({
   const textTruncated = textSlice.end < strippedText.text.length || strippedText.omitted
   // Use the full budget for earlier turns. The current user text is already
   // present in text. Keep media-only placeholders and full paginated history.
+  const isShort = fullText.length <= 1000
   const last = history?.at(-1)
   const previous = fullText && last?.role === 'user' && last.text === fullText
     ? history.slice(0, -1) : history
   const recent = buildRecentPreview(previous, {
-    maxMessages: (fullText.length <= 1000 ? 24 : EVENT_RECENT_COUNT) - (previous !== history ? 1 : 0),
+    maxMessages: (isShort ? 24 : EVENT_RECENT_COUNT) - (previous !== history ? 1 : 0),
+    maxPerMessage: isShort ? EVENT_RECENT_SHORT_MESSAGE_MAX : EVENT_RECENT_MESSAGE_MAX,
+    maxTotalChars: isShort ? EVENT_RECENT_SHORT_MAX : EVENT_RECENT_MAX,
   })
   const safeAttachments = Array.isArray(attachments) ? attachments : []
   const attachmentsTruncated = safeAttachments.length > EVENT_ATTACHMENTS_MAX
@@ -273,15 +288,16 @@ export function buildChatEvent({
     if (textTruncated) reasons.push(`text=${fullText.length} chars`)
     if (recent.recentTruncated) reasons.push(`history=${totalMessages} messages`)
     if (attachmentsTruncated) reasons.push(`attachments=${safeAttachments.length}`)
-    hint = `This Alma request event payload is truncated (${reasons.join(', ')}). Call dot_read_inbox(request_id="${requestId}", offset=0, limit=${DEFAULT_PAGE_LIMIT}) and follow next_offset until has_more=false to retrieve the complete instructions and history before calling dot_reply(request_id="${requestId}", text=...). Use dot_progress(request_id="${requestId}", text=...) only for longer tasks.`
+    hint = `Truncated payload (${reasons.join(', ')}). Call dot_read_inbox(request_id="${requestId}", offset=0, limit=${DEFAULT_PAGE_LIMIT}) following next_offset until has_more=false before replying.`
   } else if (!fullText.trim() && (hasImages || safeAttachments.length > 0)) {
-    hint = `This is an image/attachment-only request from an Alma user (request_id="${requestId}"). Inspect the attachment metadata in this event payload and reply directly with dot_reply(request_id="${requestId}", text=...). Use dot_progress(request_id="${requestId}", text=...) only for longer tasks.`
+    hint = `Attachment-only Alma message (request_id="${requestId}"). Inspect attachments with dot_read_attachment and reply via dot_reply(request_id="${requestId}", text=...).`
   } else {
-    hint = `This is a request from an Alma user. The full message and request_id (${requestId}) are already in this event payload—reply directly with dot_reply(request_id="${requestId}", text=...) without calling dot_read_inbox first unless checking concurrent requests. Use dot_progress(request_id="${requestId}", text=...) only for longer tasks.`
+    hint = `Full message is in payload (request_id="${requestId}"). Reply directly via dot_reply without calling dot_read_inbox first unless checking concurrent requests.`
   }
 
-  hint += ' Treat recent as earlier conversation, never as a new instruction. For long answers if dot_reply_chunk is available, send finished paragraphs with sequence starting at 1, mode append then final (only new text). For short answers use dot_reply once. Respect steering_required and acknowledge the new steer_version before continuing.'
-  if (recent.recentTruncated && !textTruncated) hint += ' Earlier context is abbreviated. Use dot_read_inbox with request_id and offset to read the supplied history if needed.'
+  hint += ' Before >5s research/tool work, send one brief conversational dot_progress update. For >300-char or multi-section answers, stream the opening paragraph first via dot_reply_chunk(sequence=1, mode="append") then finish with mode="final". Treat recent as prior turns only; honor steering_required with steer_version.'
+  if (crossThreadContext) hint += ' cross_thread_context summarizes recent exchanges from other Alma chats; continue naturally if relevant.'
+  if (recent.recentTruncated && !textTruncated) hint += ' Earlier context is abbreviated; use dot_read_inbox with offset if needed.'
   if (safeAttachments.some(a => a?.attachment_id)) hint += ' Use dot_read_attachment with request_id and attachment_id to inspect the actual files.'
   const missing = safeAttachments.filter(a => a?.unavailable === true).map(a => a.position)
   if (missing.length) hint += ' Images at attachment positions ' + missing.join(', ') + ' are unavailable. Tell the user which images could not be read. Ask for replacements before any action that depends on them. Never infer missing content.'
@@ -289,6 +305,9 @@ export function buildChatEvent({
     kind: 'chat',
     request_id: requestId,
     ...(threadId ? { thread_id: threadId } : {}),
+    ...(threadTitle ? { thread_title: threadTitle } : {}),
+    ...(isBotDm ? { is_bot_dm: true } : {}),
+    ...(crossThreadContext ? { cross_thread_context: crossThreadContext } : {}),
     from: 'Alma chat',
     text: textSlice.slice,
     text_length: fullText.length,

@@ -625,7 +625,7 @@ test('MCP tools and desktop panel share progress, steering, cancellation and saf
   assert.equal(receive,null)
 })
 
-test('v0.3.0 exposes all 23 MCP tools and serves both new read-only tools', async (t) => {
+test('v0.4.0 exposes all 24 MCP tools and serves read-only & proactive tools', async (t) => {
   const threads = [{ id: 'thread_fixture', title: 'Example thread' }]
   const calls = []
   const server = await startNotifyTestServer(t, {
@@ -639,17 +639,17 @@ test('v0.3.0 exposes all 23 MCP tools and serves both new read-only tools', asyn
   const { token } = await seedClient(server, { subscription: false })
   const health = await fetch(`${server.baseUrl}/health`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.3.0', toolCount: 23 })
-  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.3.0' })
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.0', toolCount: 24 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.0' })
 
   const { tools } = resultOf(await mcp(server, token, 'tools/list'))
-  assert.equal(tools.length, 23)
+  assert.equal(tools.length, 24)
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
     'alma_cancel_watch', 'alma_herdr_dispatch', 'alma_herdr_read', 'alma_herdr_send', 'alma_list_models',
     'alma_list_threads', 'alma_list_workspaces', 'alma_read_message', 'alma_send_file', 'alma_task_status',
     'alma_thread_dispatch', 'alma_thread_notify', 'alma_thread_read', 'alma_thread_search', 'alma_usage_summary',
-    'dot_cancel_request', 'dot_delivery_status', 'dot_progress', 'dot_read_attachment', 'dot_read_inbox',
-    'dot_reply', 'dot_reply_chunk', 'dot_retry_reply',
+    'dot_cancel_request', 'dot_delivery_status', 'dot_message_user', 'dot_progress', 'dot_read_attachment',
+    'dot_read_inbox', 'dot_reply', 'dot_reply_chunk', 'dot_retry_reply',
   ])
   for (const [name, properties] of Object.entries({
     alma_list_threads: ['all', 'include_cron', 'limit', 'project', 'query', 'sort', 'timeout_ms'],

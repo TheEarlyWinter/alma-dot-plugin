@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -12,7 +12,9 @@
     "network:localhost",
     "network:fetch",
     "shell:execute",
-    "chat:read"
+    "chat:read",
+    "notifications",
+    "system:openExternal"
   ],
   "activationEvents": ["onStartup"],
   "contributes": {
@@ -65,6 +67,41 @@
           "default": true,
           "description": "Emit an immediate collapsible status update in streaming replies once the webhook reaches OpenAI."
         },
+        "smoothStream": {
+          "type": "boolean",
+          "default": true,
+          "description": "Smoothly stream arriving long paragraphs in tiny fast slices with zero first-token delay."
+        },
+        "crossThreadContinuity": {
+          "type": "boolean",
+          "default": true,
+          "description": "Attach a bounded cross-thread continuity summary when starting a new Alma chat or switching threads."
+        },
+        "progressToastDelayMs": {
+          "type": "number",
+          "default": 1200,
+          "minimum": 0,
+          "maximum": 30000,
+          "description": "Delay before showing a live cancellable progress indicator in Alma desktop while waiting for Dot."
+        },
+        "detachedTtlMin": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "maximum": 1440,
+          "description": "Automatically prune unanswered detached pending requests older than this many minutes (0 disables)."
+        },
+        "approvalMode": {
+          "type": "string",
+          "enum": ["off", "dispatch", "all_write"],
+          "default": "off",
+          "description": "Require native Alma confirmation before Dot executes local dispatch or write tools."
+        },
+        "dotWebUrl": {
+          "type": "string",
+          "default": "https://chatgpt.com",
+          "description": "Official ChatGPT Dot URL opened when cloud approval or cloud computer takeover is needed."
+        },
         "defaultNotifyThreadId": {
           "type": "string",
           "default": "",
@@ -75,6 +112,39 @@
           "items": { "type": "string" },
           "default": [],
           "description": "Legacy fallback targets. The first is used when no default is configured. Explicit thread IDs are not restricted by this list."
+        },
+        "followUpHoldSec": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 45,
+          "description": "Experimental held dot_reply follow-up relay. Seconds to keep the MCP HTTP response open after the current SSE reply finishes so a same-thread follow-up can continue in the same turn. 0 disables completely (default, zero impact)."
+        },
+        "followUpThreadId": {
+          "type": "string",
+          "default": "",
+          "description": "Experimental relay isolation: when non-empty, only this thread_id may use the follow-up relay window (e.g. a temporary probe thread). Empty means the relay applies same-thread only."
+        },
+        "followUpClaimSec": {
+          "type": "number",
+          "default": 10,
+          "minimum": 2,
+          "maximum": 30,
+          "description": "Experimental relay claim window in seconds. If the holding client does not claim the follow-up with dot_read_inbox(next.request_id) in time, the event falls back to the normal webhook exactly once."
+        },
+        "followUpMaxChain": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "Experimental relay chain cap. After this many relayed turns the dot_reply no longer holds a window and the conversation returns to normal webhook delivery."
+        },
+        "replyWatchdogMs": {
+          "type": "number",
+          "default": 15000,
+          "minimum": 0,
+          "maximum": 120000,
+          "description": "Experimental relay reply watchdog in milliseconds. If a claimed follow-up goes silent (no dot_progress, dot_reply_chunk, dot_reply or cancel) for this long while still pending, it is delivered via the normal webhook exactly once. 0 disables."
         },
         "enabled": {
           "type": "boolean",

@@ -28,6 +28,26 @@ function rpcError(id, code, message, data) {
   const numericCode = Number.isInteger(code) ? code : -32603
   return { jsonrpc: '2.0', id: id ?? null, error: { code: numericCode, message, ...(data ? { data } : {}) } }
 }
+// Bind an AbortSignal to an in-flight MCP HTTP response. Fires when the
+// transport (e.g. OpenAI/Cloudflare) drops the connection before we have
+// finished writing, so a held dot_reply can let go immediately instead of
+// waiting out its hold window. Normal completion never fires it.
+// Only the response is watched: IncomingMessage emits 'close' as soon as
+// the request body has been read (writableEnded still false), which would
+// abort a still-held call at ~0ms. Mirrors the compat chat handler.
+function responseAbortSignal(req, res) {
+  const controller = new AbortController()
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort()
+  }
+  res?.once?.('close', onClose)
+  res?.once?.('error', onClose)
+  const cleanup = () => {
+    res?.off?.('close', onClose)
+    res?.off?.('error', onClose)
+  }
+  return { signal: controller.signal, cleanup }
+}
 function safeString(value, max = 2048) { return typeof value === 'string' && value.length <= max }
 function stripTrailingSlash(value) { return String(value || '').replace(/\/+$/, '') }
 function resourceMatches(given, baseUrl) {
@@ -150,13 +170,14 @@ export function providerInstructions() {
     'Use alma_thread_read with offset for message pages or char_offset for a long page. For large logs use alma_herdr_read with char_offset. Read the original before acting on an old instruction. Never interpret an old summary as new permission.',
     '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若收到 kind=chat 的 dot.event 且事件载荷的 request_id 与 text 已完整（text_truncated 不为真），可直接处理并调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox）；仅在需要确认多条并发待回复请求或载荷不完整时再调用 dot_read_inbox。耗时较长时可用 dot_progress(request_id, text) 报告简短进度。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
     'English: This is the user’s ChatGPT Dot channel inside Alma. When a kind=chat dot.event includes request_id and complete untruncated text in its payload, respond directly with dot_reply(request_id, text) without calling dot_read_inbox first; call dot_read_inbox only when checking for multiple concurrent pending requests or incomplete payloads. Use dot_progress(request_id, text) for brief updates on longer tasks. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect results with the read/status tools, and rely on completion events to report back. Never mix request IDs or task IDs.',
-    '短聊直接 dot_reply。长文可调用 dot_reply_chunk，从序号 1 开始逐段追加新正文并以 final 结束。每次检查工具结果。收到 steering_required 时先处理该请求的 updates，带返回的 steer_version 重试，保留原有授权边界。等待补充信息可用 dot_progress 的 needs_input，必要时再用 dot_read_inbox 查询，取消后停止回传。不要传内部推理。',
-    '主动汇报定时任务结果、后台提醒或手动同步摘要时，使用 alma_thread_notify（默认 no_context: true，不触发模型回复或系统锁屏推送）。 Use alma_thread_notify for scheduled task results, background reminders, or manual sync summaries (no_context defaults to true; no new model reply or OS lock-screen push).',
+    '短聊直接 dot_reply。预计需要联网搜索、读多个文件或思考超过 5 秒时，先调一次简短自然的 dot_progress 告诉用户你正在做什么。长文（超过约 300 字或分多点展开）优先用 dot_reply_chunk 从序号 1 开始先发首段/核心结论，再逐段追加并以 final 结束。每次检查工具结果。收到 steering_required 时先处理该请求的 updates，带返回的 steer_version 重试，保留原有授权边界。等待用户补充或需要用户去 ChatGPT 官方端审批/接管云电脑时用 dot_progress 的 needs_input，取消后停止回传。不要传内部推理。',
+    '当事件包含 cross_thread_context（用户在 Alma 换了会话或新开了对话）时，自然承接之前的上下文，不要生硬提及技术字段名。',
+    '后台任务完成、定时巡检有结果或想主动回来找用户接着聊时，优先用 dot_message_user（默认发回专属主聊天室、自动进入上下文并支持忙时自动排队提醒）。仅在不希望进入模型上下文的静默通知时用 alma_thread_notify（默认 no_context: true，不触发模型回复或系统锁屏推送）。 Use alma_thread_notify for scheduled task results, background reminders, or manual sync summaries (no_context defaults to true; no new model reply or OS lock-screen push).',
   ].join('\n\n')
 }
 
 export class McpOAuthService {
-  constructor({ store, baseUrl, tools = {}, webhookTransport, callbackValidator = validateCallbackUrl, telemetry = null, now = () => Date.now() }) {
+  constructor({ store, baseUrl, tools = {}, webhookTransport, callbackValidator = validateCallbackUrl, telemetry = null, onToolCall = null, now = () => Date.now() }) {
     this.store = store
     this.baseUrl = stripTrailingSlash(baseUrl)
     this.resource = `${this.baseUrl}/mcp`
@@ -164,6 +185,7 @@ export class McpOAuthService {
     this.webhookTransport = webhookTransport
     this.callbackValidator = callbackValidator
     this.telemetry = telemetry
+    this.onToolCall = typeof onToolCall === 'function' ? onToolCall : null
     this.now = now
     this.codes = new Map()
     this.forms = new Map()
@@ -350,6 +372,14 @@ export class McpOAuthService {
         schema({ ...answer, sequence: { type: 'integer', minimum: 1, maximum: 256 }, mode: { type: 'string', enum: ['append', 'final', 'abort'] } }, ['request_id', 'sequence', 'mode', 'text'])],
       ['dot_reply', 'Return the complete final answer. If steering_required, apply the user updates and retry with steer_version.', false,
         schema(answer, ['request_id', 'text'])],
+      ['dot_message_user', 'Proactively reach out to the user (e.g. after a background task completes or when you have an update to share). Routes to your dedicated DM by default, keeps the message in conversation context so the user can reply naturally, queues automatically if the thread is busy, and alerts the user in Alma.', false,
+        schema({
+          text: { type: 'string', minLength: 1 },
+          thread_id: str,
+          in_context: { type: 'boolean', default: true },
+          alert: { type: 'boolean', default: true },
+          idempotency_key: { type: 'string', maxLength: 128 },
+        }, ['text'])],
       ['alma_list_workspaces', 'List Herdr workspaces and active chats.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_models', 'List Alma providers and models.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_threads', 'List local Alma threads or search across threads by query. Use alma_thread_search to search messages within one thread.', true,
@@ -402,10 +432,10 @@ export class McpOAuthService {
     })
   }
 
-  async #callTool(name, args, client) {
+  async #callTool(name, args, client, signal = null) {
     const handler = Object.hasOwn(this.tools, name) ? this.tools[name] : undefined
     if (typeof handler !== 'function') throw Object.assign(new Error('Unknown or unavailable tool'), { code: -32601 })
-    return handler(args || {}, { clientId: client.clientId, resource: client.resource })
+    return handler(args || {}, { clientId: client.clientId, resource: client.resource, signal })
   }
 
   async #mcp(req, res) {
@@ -426,21 +456,33 @@ export class McpOAuthService {
     })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
-      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.3.0' }, instructions: this.instructions }))
+      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.4.0' }, instructions: this.instructions }))
     }
     if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))
     if (message.method === 'tools/list') return json(res, 200, rpcResult(id, { tools: this.#toolsList() }))
     if (message.method === 'tools/call') {
       if (typeof params.name !== 'string') return json(res, 200, rpcError(id, -32602, 'Invalid tool name'))
+      if (this.onToolCall) {
+        try {
+          this.onToolCall({
+            toolName: params.name,
+            requestId: typeof params.arguments?.request_id === 'string' ? params.arguments.request_id : undefined,
+            args: params.arguments || {},
+          })
+        } catch {}
+      }
+      const { signal, cleanup } = responseAbortSignal(req, res)
       try {
-        const value = await this.#callTool(params.name, params.arguments || {}, client)
+        const value = await this.#callTool(params.name, params.arguments || {}, client, signal)
+        cleanup()
         if (params.name === 'dot_read_attachment' && Array.isArray(value?.content)) {
           const { content, data_base64, ...metadata } = value
           return json(res, 200, rpcResult(id, { content, structuredContent: metadata }))
         }
         return json(res, 200, rpcResult(id, { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value }))
       } catch (error) {
+        cleanup()
         const rpcCode = Number.isInteger(error?.rpcCode) ? error.rpcCode
           : (Number.isInteger(error?.code) ? error.code : -32603)
         const data = typeof error?.code === 'string' && error.code ? { code: error.code } : undefined
@@ -476,6 +518,7 @@ export class McpOAuthService {
         properties: {
           kind: { type: 'string', enum: ['chat', 'task_completed'] },
           request_id: { type: 'string' }, thread_id: { type: 'string' }, task_id: { type: 'string' },
+          thread_title: { type: 'string' }, is_bot_dm: { type: 'boolean' }, cross_thread_context: { type: 'string' },
           text_length: { type: 'integer' }, text_truncated: { type: 'boolean' }, recent_truncated: { type: 'boolean' },
           total_messages: { type: 'integer' }, omitted_messages: { type: 'integer' }, omitted_system_messages: { type: 'integer' },
           truncated: { type: 'boolean' }, base64_omitted: { type: 'boolean' }, has_images: { type: 'boolean' },

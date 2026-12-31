@@ -59,15 +59,31 @@ export function subscriptionStatus(records, now = Date.now()) {
 }
 
 export function monitorSubscriptions({ server, status, ui, logger, now = Date.now, intervalMs = 60000 }) {
-  let stopped = false, inFlight, lastText
+  let stopped = false, inFlight, lastText, latestSummary = null
   let notified = new Set()
+  const baseLabel = (summary) => {
+    const name = server.getDisplayName?.() || 'Dot'
+    const friendly = summary.label === '已订阅' ? '在线' : summary.label
+    return `${name} · ${friendly}`
+  }
+  function renderStatus() {
+    if (stopped || !latestSummary) return
+    const live = server.activity?.currentSummary?.()
+    if (live) {
+      status.text = live.text
+      status.tooltip = `AlmaDot · 127.0.0.1:${server.port}\n${live.label}\n${latestSummary.details}`
+      return
+    }
+    status.text = baseLabel(latestSummary)
+    status.tooltip = 'AlmaDot · 127.0.0.1:' + server.port + '\n' + latestSummary.details
+  }
   async function tick() {
     const records = await server.mcp.subscriptionWindows()
     if (stopped) return
     const summary = subscriptionStatus(records, now())
-    if (lastText !== summary.details) {
-      status.text = 'Dot · ' + summary.label
-      status.tooltip = 'AlmaDot · 127.0.0.1:' + server.port + '\n' + summary.details
+    latestSummary = summary
+    if (lastText !== summary.details || !server.activity?.currentSummary?.()) {
+      renderStatus()
       lastText = summary.details
     }
     const key = r => [r.kind, r.end, r.state].join('/')
@@ -88,12 +104,13 @@ export function monitorSubscriptions({ server, status, ui, logger, now = Date.no
   }
   const timer = setInterval(refresh, intervalMs)
   timer.unref?.()
-  return { refresh, dispose() { stopped = true; clearInterval(timer) } }
+  return { refresh, renderStatus, dispose() { stopped = true; clearInterval(timer) } }
 }
 
 export async function activate(context) {
   const enabled = await context.settings.get('enabled', true)
   if (!enabled) return { dispose() {} }
+  const almaApiBase = process.env.ALMA_API_URL || 'http://127.0.0.1:23001'
   const config = {
     baseUrl: await context.settings.get('baseUrl', 'https://dot.example.com'),
     port: Number(await context.settings.get('port', 49725)),
@@ -101,12 +118,33 @@ export async function activate(context) {
     pollIntervalMs: Number(await context.settings.get('pollIntervalMs', 5000)),
     cleanContext: await context.settings.get('cleanContext', true),
     instantAck: await context.settings.get('instantAck', true),
+    smoothStream: await context.settings.get('smoothStream', true),
+    crossThreadContinuity: await context.settings.get('crossThreadContinuity', true),
+    progressToastDelayMs: Number(await context.settings.get('progressToastDelayMs', 1200)),
+    detachedTtlMs: Math.max(0, Number(await context.settings.get('detachedTtlMin', 30))) * 60 * 1000,
+    approvalMode: await context.settings.get('approvalMode', 'off'),
+    dotWebUrl: await context.settings.get('dotWebUrl', 'https://chatgpt.com'),
     defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
     allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
+    followUpHoldSec: Number(await context.settings.get('followUpHoldSec', 0)),
+    followUpThreadId: await context.settings.get('followUpThreadId', ''),
+    followUpClaimSec: Number(await context.settings.get('followUpClaimSec', 10)),
+    followUpMaxChain: Number(await context.settings.get('followUpMaxChain', 4)),
+    replyWatchdogMs: Number(await context.settings.get('replyWatchdogMs', 15000)),
+    almaApiBase,
   }
   const runner = createAlmaRunner()
-  const server = await createDotServer({ ...config, context, runner, watcherRunner: createWatcherRunner(runner), watch: true })
+  let monitorRef = null
+  const server = await createDotServer({
+    ...config,
+    context,
+    runner,
+    watcherRunner: createWatcherRunner(runner),
+    watch: true,
+    onActivityStatusChange: () => monitorRef?.renderStatus?.(),
+  })
   await server.listen()
+  await server.continuity?.discoverDotBot?.().catch(() => null)
   context.logger.info(`[alma-dot-plugin] loopback server listening at 127.0.0.1:${server.port}; issuer=${server.baseUrl}`)
 
   const provider = context.providers.register({
@@ -124,19 +162,54 @@ export async function activate(context) {
   })
 
   const status = context.ui.createStatusBarItem({ id: 'status', alignment: 'left', priority: 70 })
-  status.text = 'Dot: 本地桥已连接'
+  status.text = `${server.getDisplayName?.() || 'Dot'} · 连接中`
   status.tooltip = `ChatGPT Dot loopback provider on 127.0.0.1:${server.port}`
   status.command = `${context.id}.openPanel`
   const monitor = monitorSubscriptions({ server, status, ui: context.ui, logger: context.logger })
+  monitorRef = monitor
   await monitor.refresh()
   status.show()
 
   const p = server.oauthCredentials
-  const panelHtml = panelPage(`<p>本地 Provider：<code>chatgpt-dot / dot</code></p><p>本地兼容接口：<code>http://127.0.0.1:${server.port}/v1</code></p><p>公网 MCP 地址：<code>${escapeHtml(server.baseUrl)}/mcp</code></p><p>OAuth 用户名：<code>${escapeHtml(p.username)}</code></p><p>OAuth 强口令：<code>${escapeHtml(p.password)}</code></p><p>状态文件：<code>${escapeHtml(server.statePath)}</code></p><p class="note">Cloudflare Named Tunnel 由你单独配置到本地 loopback；不要把 /v1/* 转发到公网。</p><p class="note">在 ChatGPT 端添加 MCP 后，让 Dot 订阅 <code>dot.event</code>。没有活跃订阅时，Alma Provider 会立即提示，不会挂起等待。</p>`)
+  const displayName = server.getDisplayName?.() || 'ChatGPT Dot'
+  const panelHtml = panelPage(`<p>本地 Provider：<code>chatgpt-dot / dot</code></p><p>本地兼容接口：<code>http://127.0.0.1:${server.port}/v1</code></p><p>公网 MCP 地址：<code>${escapeHtml(server.baseUrl)}/mcp</code></p><p>OAuth 用户名：<code>${escapeHtml(p.username)}</code></p><p>OAuth 强口令：<code>${escapeHtml(p.password)}</code></p><p>状态文件：<code>${escapeHtml(server.statePath)}</code></p><p class="note">Cloudflare Named Tunnel 由你单独配置到本地 loopback；不要把 /v1/* 转发到公网。</p><p class="note">在 ChatGPT 端添加 MCP 后，让 Dot 订阅 <code>dot.event</code>。没有活跃订阅时，Alma Provider 会立即提示，不会挂起等待。</p>`, { title: displayName })
   const panelIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/></svg>'
-  const panel = context.ui.createPanel({ id: 'control', title: 'ChatGPT Dot', icon: panelIcon, html: panelHtml })
+  const panel = context.ui.createPanel({ id: 'control', title: displayName, icon: panelIcon, html: panelHtml })
 
-  const binding = bindChatPanel(panel, server.compat)
+  const toolbarBtn = typeof context.ui.createToolbarButton === 'function'
+    ? context.ui.createToolbarButton({
+        id: 'dot-controls',
+        icon: panelIcon,
+        tooltip: `${displayName}：实时状态 / 补充要求 / 审批控制`,
+        onClick: () => (panel.toggle ? panel.toggle() : panel.show()),
+      })
+    : null
+
+  const extraHooks = []
+  if (typeof context.events?.on === 'function') {
+    for (const evName of ['thread.activated', 'thread.created']) {
+      extraHooks.push(context.events.on(evName, (input) => {
+        if (input?.threadId && input?.title) server.continuity?.rememberThreadTitle(input.threadId, input.title)
+      }))
+    }
+    // Optional native chat-box steering hook (activated automatically when Alma host supports `chat.steer`).
+    try {
+      extraHooks.push(context.events.on('chat.steer', async (input, output) => {
+        const providerId = String(input?.providerId ?? '')
+        if (providerId && providerId !== 'chatgpt-dot' && providerId !== 'plugin:alma-dot-plugin:chatgpt-dot') return
+        if (!input?.threadId || typeof input?.text !== 'string' || !input.text.trim()) return
+        const res = await server.compat.steerByThread(input.threadId, input.text)
+        if (res.ok && output && typeof output === 'object') output.handled = true
+      }))
+    } catch {}
+  }
+
+  const binding = bindChatPanel(panel, server.compat, {
+    approval: server.approval,
+    proactive: server.proactive,
+    listTasks: () => server.watcher?.listTasks() || Promise.resolve([]),
+    openCloud: () => typeof context.ui.openExternal === 'function' ? context.ui.openExternal(server.dotWebUrl || 'https://chatgpt.com') : Promise.resolve(false),
+  })
   const commandStatus = context.commands.register('status', async () => {
     const [subscriptions, tasks, inbox] = await Promise.all([
       server.mcp.activeSubscriptions(),
@@ -152,6 +225,40 @@ export async function activate(context) {
   })
   const commandPanel = context.commands.register('openPanel', async () => panel.show())
 
+  // Live settings: follow-up relay knobs and the default notify target can
+  // be flipped without restarting the plugin or dropping the tunnel.
+  // The Alma host fires one event per changed key in the shape
+  // { key, oldValue, newValue }; older/other hosts may pass a plain
+  // key->value map instead. Accept both, and always read the freshest
+  // value back through settings.get so a stale event payload can never
+  // resurrect a superseded value.
+  const LIVE_SETTING_KEYS = [
+    ['followUpHoldSec', 0, (patch, value) => { patch.followUpHoldSec = Number(value) }],
+    ['followUpThreadId', '', (patch, value) => { patch.followUpThreadId = value }],
+    ['followUpClaimSec', 10, (patch, value) => { patch.followUpClaimSec = Number(value) }],
+    ['followUpMaxChain', 4, (patch, value) => { patch.followUpMaxChain = Number(value) }],
+    ['replyWatchdogMs', 15000, (patch, value) => { patch.replyWatchdogMs = Number(value) }],
+  ]
+  const onSettingsChange = typeof context.settings?.onDidChange === 'function'
+    ? context.settings.onDidChange(async (event) => {
+        try {
+          const changed = new Set()
+          if (event && typeof event === 'object') {
+            if (typeof event.key === 'string') changed.add(event.key)
+            else for (const key of Object.keys(event)) changed.add(key)
+          }
+          const patch = {}
+          for (const [key, fallback, apply] of LIVE_SETTING_KEYS) {
+            if (changed.has(key)) apply(patch, await context.settings.get(key, fallback))
+          }
+          if (Object.keys(patch).length) server.setFollowUpConfig(patch)
+          if (changed.has('defaultNotifyThreadId')) {
+            server.setDefaultNotifyThreadId(await context.settings.get('defaultNotifyThreadId', ''))
+          }
+        } catch {}
+      })
+    : null
+
   let disposed = false
   return {
     server,
@@ -159,8 +266,11 @@ export async function activate(context) {
     async dispose() {
       if (disposed) return
       disposed = true
+      if (onSettingsChange) {
+        try { disposeOf(onSettingsChange)() } catch {}
+      }
       monitor.dispose()
-      for (const item of [provider, status, binding, panel, commandStatus, commandPanel]) {
+      for (const item of [provider, status, toolbarBtn, binding, panel, commandStatus, commandPanel, ...extraHooks]) {
         try { disposeOf(item)() } catch (error) { context.logger.warn(`[alma-dot-plugin] dispose failed: ${error.message}`) }
       }
       await server.close()
