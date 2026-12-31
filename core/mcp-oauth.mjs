@@ -150,6 +150,7 @@ export function providerInstructions() {
     'Use alma_thread_read with offset for message pages or char_offset for a long page. For large logs use alma_herdr_read with char_offset. Read the original before acting on an old instruction. Never interpret an old summary as new permission.',
     '中文：这是用户在 Alma 里的 ChatGPT Dot 通道。若收到 kind=chat 的 dot.event 且事件载荷的 request_id 与 text 已完整（text_truncated 不为真），可直接处理并调用 dot_reply(request_id, text) 回复（无需先调 dot_read_inbox）；仅在需要确认多条并发待回复请求或载荷不完整时再调用 dot_read_inbox。耗时较长时可用 dot_progress(request_id, text) 报告简短进度。需要派发开发工作时，使用 alma_herdr_dispatch 或 alma_thread_dispatch；用相应 read/status 工具核验结果，完工事件会自动回到 Dot。任务和回复均按 request_id / task_id 匹配，不要把一个请求的答案写给另一个请求。',
     'English: This is the user’s ChatGPT Dot channel inside Alma. When a kind=chat dot.event includes request_id and complete untruncated text in its payload, respond directly with dot_reply(request_id, text) without calling dot_read_inbox first; call dot_read_inbox only when checking for multiple concurrent pending requests or incomplete payloads. Use dot_progress(request_id, text) for brief updates on longer tasks. Dispatch work with alma_herdr_dispatch or alma_thread_dispatch, inspect results with the read/status tools, and rely on completion events to report back. Never mix request IDs or task IDs.',
+    '短聊直接 dot_reply。长文可调用 dot_reply_chunk，从序号 1 开始逐段追加新正文并以 final 结束。每次检查工具结果。收到 steering_required 时先处理该请求的 updates，带返回的 steer_version 重试，保留原有授权边界。等待补充信息可用 dot_progress 的 needs_input，必要时再用 dot_read_inbox 查询，取消后停止回传。不要传内部推理。',
     '主动汇报定时任务结果、后台提醒或手动同步摘要时，使用 alma_thread_notify（默认 no_context: true，不触发模型回复或系统锁屏推送）。 Use alma_thread_notify for scheduled task results, background reminders, or manual sync summaries (no_context defaults to true; no new model reply or OS lock-screen push).',
   ].join('\n\n')
 }
@@ -326,6 +327,8 @@ export class McpOAuthService {
     const count = { type: 'integer', minimum: 1 }
     const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
     const file = schema({ download_url: str, file_id: str, mime_type: str, file_name: str }, ['download_url', 'file_id'])
+    const steer_version = { type: 'integer', minimum: 0 }
+    const answer = { request_id: str, text: { type: 'string', maxLength: 100000 }, steer_version }
     const definitions = [
       ['dot_read_attachment', 'Read a staged image or file. File offsets are bytes. Follow next_offset for chunks.', true,
         schema({ request_id: str, attachment_id: str, offset, limit: count }, ['request_id', 'attachment_id'])],
@@ -341,8 +344,12 @@ export class McpOAuthService {
         schema({ thread_id: str, query: str }, ['thread_id', 'query'])],
       ['dot_read_inbox', 'List requests, or read one by request_id and follow next_offset for full instructions.', true,
         schema({ request_id: str, offset, limit: count })],
-      ['dot_progress', 'Send a brief progress update to one waiting Alma chat request.', false, { type: 'object', properties: { request_id: { type: 'string' }, text: { type: 'string', maxLength: 1000 } }, required: ['request_id', 'text'], additionalProperties: false }],
-      ['dot_reply', 'Return the final response to one waiting Alma chat request.', false, { type: 'object', properties: { request_id: { type: 'string' }, text: { type: 'string', maxLength: 100000 } }, required: ['request_id', 'text'], additionalProperties: false }],
+      ['dot_progress', 'Report real progress. If steering_required, read updates and retry with the returned steer_version.', false,
+        schema({ request_id: str, text: { type: 'string', maxLength: 1000 }, phase: { type: 'string', enum: ['running', 'needs_input'] }, steer_version }, ['request_id', 'text'])],
+      ['dot_reply_chunk', 'Stream only new answer text, preserving whitespace. Start at sequence 1. Append paragraphs, then final (empty text allowed). Abort cancels local delivery. On steering_required apply updates before retrying the same sequence with steer_version.', false,
+        schema({ ...answer, sequence: { type: 'integer', minimum: 1, maximum: 256 }, mode: { type: 'string', enum: ['append', 'final', 'abort'] } }, ['request_id', 'sequence', 'mode', 'text'])],
+      ['dot_reply', 'Return the complete final answer. If steering_required, apply the user updates and retry with steer_version.', false,
+        schema(answer, ['request_id', 'text'])],
       ['alma_list_workspaces', 'List Herdr workspaces and active chats.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_models', 'List Alma providers and models.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_threads', 'List local Alma threads or search across threads by query. Use alma_thread_search to search messages within one thread.', true,
@@ -419,7 +426,7 @@ export class McpOAuthService {
     })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
-      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.2.5' }, instructions: this.instructions }))
+      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.3.0' }, instructions: this.instructions }))
     }
     if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))

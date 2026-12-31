@@ -581,7 +581,51 @@ test('latency telemetry records all stages without secrets, instant SSE ack uses
   } finally { await server.close(); await cleanupDir(dir) }
 })
 
-test('v0.2.5 exposes all 22 MCP tools and serves both new read-only tools', async (t) => {
+test('MCP tools and desktop panel share progress, steering, cancellation and safe final delivery', async t => {
+  const { bindChatPanel, panelPage } = await import('../core/panel.mjs')
+  const events = [], messages = []
+  const server = await startNotifyTestServer(t, { webhookTransport: fakeWebhookTransport(events) })
+  const { token } = await seedClient(server)
+  let receive
+  const binding = bindChatPanel({
+    onMessage(fn) { receive = fn; return { dispose() { receive = null } } },
+    postMessage(msg) { messages.push(msg) },
+  }, server.compat)
+  const html = panelPage('test')
+  assert.match(html, /window\.alma\.onMessage/)
+  assert.doesNotMatch(html, /\.innerHTML/)
+  const send = () => fetch(server.baseUrl + '/v1/chat/completions', {
+    method: 'POST', headers: { authorization: 'Bearer ' + server.localApiKey, 'x-alma-thread-id': 'source_1' },
+    body: JSON.stringify({ stream: true, messages: [{ role:'user', content:'private body' }] }),
+  })
+  const response = await send()
+  const request_id = response.headers.get('x-alma-request-id')
+  const thread_id = 'source_1'
+  const tool = (name,args) => callTool(server,token,name,{request_id,...args})
+  await receive({ action: 'ready' })
+  assert.equal(messages.at(-1).items[0].request_id, request_id)
+  assert.ok((await tool('dot_progress',{ text:'choose', phase:'needs_input' })).ok)
+  assert.equal(messages.at(-1).items[0].phase,'needs_input')
+  await receive({ action:'steer', thread_id, request_id, text:'blue', steer_version:0 })
+  const a = { mode:'append', sequence:1, text:'A' }
+  const rejected = await tool('dot_reply_chunk',a)
+  assert.deepEqual(rejected.updates,['blue'])
+  assert.ok((await tool('dot_reply_chunk',{...a, steer_version:1})).ok)
+  assert.equal((await tool('dot_reply',{ text:'A wrong' })).reason, 'steering_required')
+  assert.ok((await tool('dot_reply',{ text:'AB', steer_version:1 })).ok)
+  assert.equal(messages.at(-1).items[0].phase,'completed')
+  const sse = await readSse(response)
+  assert.ok(sse.includes('"content":"A"') && sse.includes('"content":"B"') && !sse.includes('wrong'))
+  const second = await send()
+  await receive({ action:'cancel', request_id:second.headers.get('x-alma-request-id'), thread_id })
+  assert.match(await readSse(second), /已取消/)
+  assert.equal(messages.at(-1).items[0].phase,'cancelled')
+  assert.ok(!JSON.stringify(messages).includes('private body'))
+  binding.dispose()
+  assert.equal(receive,null)
+})
+
+test('v0.3.0 exposes all 23 MCP tools and serves both new read-only tools', async (t) => {
   const threads = [{ id: 'thread_fixture', title: 'Example thread' }]
   const calls = []
   const server = await startNotifyTestServer(t, {
@@ -595,17 +639,17 @@ test('v0.2.5 exposes all 22 MCP tools and serves both new read-only tools', asyn
   const { token } = await seedClient(server, { subscription: false })
   const health = await fetch(`${server.baseUrl}/health`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.2.5', toolCount: 22 })
-  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.2.5' })
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.3.0', toolCount: 23 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.3.0' })
 
   const { tools } = resultOf(await mcp(server, token, 'tools/list'))
-  assert.equal(tools.length, 22)
+  assert.equal(tools.length, 23)
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
     'alma_cancel_watch', 'alma_herdr_dispatch', 'alma_herdr_read', 'alma_herdr_send', 'alma_list_models',
     'alma_list_threads', 'alma_list_workspaces', 'alma_read_message', 'alma_send_file', 'alma_task_status',
     'alma_thread_dispatch', 'alma_thread_notify', 'alma_thread_read', 'alma_thread_search', 'alma_usage_summary',
     'dot_cancel_request', 'dot_delivery_status', 'dot_progress', 'dot_read_attachment', 'dot_read_inbox',
-    'dot_reply', 'dot_retry_reply',
+    'dot_reply', 'dot_reply_chunk', 'dot_retry_reply',
   ])
   for (const [name, properties] of Object.entries({
     alma_list_threads: ['all', 'include_cron', 'limit', 'project', 'query', 'sort', 'timeout_ms'],

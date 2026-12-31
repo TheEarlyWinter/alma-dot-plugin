@@ -14,6 +14,7 @@ import {
   MAX_INBOX_LIST_LIMIT,
   MAX_PAGE_LIMIT,
   buildChatEvent,
+  cleanAlmaTurns,
   buildInboxSummary,
   messageText,
   normalizeHistory,
@@ -36,8 +37,12 @@ import {
   serializePendingRecord,
 } from './chat-pending.mjs'
 
+import {
+  ChatSessions, MAX_PARTS, MAX_REPLY_LENGTH, session, queueSteer,
+  checkVersion, direction, receiptKey,
+} from './chat-session.mjs'
+
 const MAX_CANCELLED_IDS = 256
-const MAX_REPLY_LENGTH = 100000
 
 function safeEqual(a, b) {
   const aa = Buffer.from(String(a))
@@ -128,6 +133,7 @@ function safeWrite(res, chunk) {
 }
 
 export class OpenAICompatServer {
+  sessions = new ChatSessions()
   #pending = new Map()
   #deliveries = new Map()
   #inFlightDeliveries = new Set()
@@ -143,6 +149,7 @@ export class OpenAICompatServer {
     publishEvent = async () => [],
     publicBaseUrl = 'https://dot.example.com',
     instantAck = true,
+    cleanContext = true,
     telemetry = null,
     store = null,
     deliverReply = null,
@@ -163,6 +170,7 @@ export class OpenAICompatServer {
     this.publishEvent = publishEvent
     this.publicBaseUrl = String(publicBaseUrl).replace(/\/+$/, '')
     this.instantAck = instantAck !== false
+    this.cleanContext = cleanContext !== false
     this.telemetry = telemetry
     this.store = store
     this.#storeAdapter = new PendingChatStoreAdapter(store)
@@ -247,6 +255,7 @@ export class OpenAICompatServer {
     const entry = this.#pending.get(requestId)
     if (!entry || entry.status !== 'pending' || entry.detached) return false
     entry.detached = true
+    this.sessions.changed()
     entry.detached_at = new Date().toISOString()
     entry.disconnect_reason = reason
     if (entry.keepalive) {
@@ -317,6 +326,15 @@ export class OpenAICompatServer {
     if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) {
       return this.#sendJson(res, 400, { error: { message: 'messages must be an array', type: 'invalid_request_error' } })
     }
+    const origin = this.origins?.consume(body.messages)
+    if (origin && this.cleanContext) {
+      const before = body.messages
+      body.messages = cleanAlmaTurns(before)
+      body.removedContextChars = body.messages.reduce((n, msg, i) => n + (msg === before[i] ? 0 :
+        messageText(before[i].content).length - messageText(msg.content).length), 0)
+    } else {
+      body.removedContextChars = 0
+    }
     const model = typeof body.model === 'string' ? body.model : 'dot'
     const currentUserIndex = findLastUserIndex(body.messages)
     const userMessage = currentUserIndex >= 0 ? body.messages[currentUserIndex] : undefined
@@ -341,7 +359,7 @@ export class OpenAICompatServer {
 
     const requestId = `req_${crypto.randomBytes(16).toString('hex')}`
     const id = `chatcmpl_${crypto.randomBytes(12).toString('hex')}`
-    const threadId = this.origins?.consume(body.messages) ?? resolveThreadId(req, body, {
+    const threadId = origin ?? resolveThreadId(req, body, {
       trustBodyMetadata: this.trustBodyMetadata,
       validateThreadId: this.validateThreadId,
     })
@@ -371,7 +389,8 @@ export class OpenAICompatServer {
     }
 
     const t0Mono = this.telemetry?.nowMono()
-    this.telemetry?.markChatRequestIn({ requestId, stream: body.stream === true, t0Mono })
+    this.telemetry?.markChatRequestIn({ requestId, stream: body.stream === true, t0Mono,
+      contextRemoved: body.removedContextChars, textLength: text.length })
     const normalized = normalizeHistory(body.messages, {
       currentUserIndex,
       currentAttachments: attachments,
@@ -409,6 +428,7 @@ export class OpenAICompatServer {
       completionId: id,
       model,
       progressCount: 0,
+      flow: session(),
     }
 
     const onDisconnect = () => {
@@ -430,6 +450,7 @@ export class OpenAICompatServer {
 
     this.#pending.set(requestId, entry)
     this.#armEntryTimeout(entry)
+    this.sessions.changed()
 
     // Persist before emitting the webhook so a restart or crash never loses a request Dot has already seen.
     await this.#storeAdapter.upsert(serializePendingRecord(entry))
@@ -468,10 +489,14 @@ export class OpenAICompatServer {
           }
           if (!this.#closed && this.#pending.get(requestId) === entry && entry.status === 'pending') {
             entry.webhookConfirmed = true
+            if (entry.flow.phase === 'queued') {
+              entry.flow.phase = 'accepted'
+              this.sessions.changed()
+            }
             void this.#storeAdapter.upsert(serializePendingRecord(entry)).catch(() => {})
           }
           if (
-            this.instantAck &&
+            this.instantAck && entry.flow.phase === 'accepted' &&
             entry.status === 'pending' &&
             !entry.detached &&
             entry.streamResponse &&
@@ -514,7 +539,7 @@ export class OpenAICompatServer {
         entry.keepalive = null
       }
       if (result.detached || result.written || res.destroyed || res.writableEnded) return
-      const output = result.error ? friendlyErrorText(result.error) : result.text
+      const output = result.error ? (entry.flow.parts.length ? '\n\n' : '') + friendlyErrorText(result.error) : result.text
       safeWrite(res, sseChunk(id, model, output))
       safeWrite(res, sseChunk(id, model, null, 'stop'))
       try { res.end('data: [DONE]\n\n') } catch {}
@@ -549,6 +574,7 @@ export class OpenAICompatServer {
     entry.status = status
     this.#clearEntryResources(entry)
     this.#pending.delete(requestId)
+    this.sessions.finish(entry, status, entry.receipt)
     if (persistRemove) {
       void this.#storeAdapter.remove(requestId)
     }
@@ -628,6 +654,7 @@ export class OpenAICompatServer {
     if (!deliveryError) {
       this.#clearDeliveryTimer(record)
       this.#deliveries.delete(requestId)
+      this.sessions.changed()
       await this.#storeAdapter.remove(requestId)
       this.telemetry?.record?.({
         stage: 'detached_reply_delivered',
@@ -642,6 +669,7 @@ export class OpenAICompatServer {
     record.last_delivery_error = deliveryError
     if (record.delivery_attempts >= this.deliveryMaxAttempts) {
       record.status = 'delivery_failed'
+      this.sessions.changed()
       record.next_retry_at = null
       this.#clearDeliveryTimer(record)
       await this.#storeAdapter.upsert(serializeDeliveryRecord(record))
@@ -727,7 +755,8 @@ export class OpenAICompatServer {
           })
           res.flushHeaders?.()
         }
-        res.write(sseChunk(entry.completionId, entry.model, output))
+        const suffix = output.slice(entry.flow.parts.join('').length)
+        if (suffix) res.write(sseChunk(entry.completionId, entry.model, suffix))
         res.write(sseChunk(entry.completionId, entry.model, null, 'stop'))
         res.end('data: [DONE]\n\n')
         return true
@@ -765,6 +794,8 @@ export class OpenAICompatServer {
         return
       }
       entry.webhookConfirmed = true
+      if (entry.flow.phase === 'queued') entry.flow.phase = 'accepted'
+      this.sessions.changed()
       void this.#storeAdapter.upsert(serializePendingRecord(entry)).catch(() => {})
     }, retry)
   }
@@ -823,6 +854,7 @@ export class OpenAICompatServer {
         const entry = {
           request_id: requestId,
           webhookConfirmed: raw.webhook_confirmed !== false,
+          flow: session(raw.flow ?? { phase: raw.webhook_confirmed === false ? 'queued' : 'accepted' }),
           thread_id: safeThreadId,
           text: typeof raw.text === 'string' ? raw.text : '',
           history: Array.isArray(raw.history) ? raw.history : [],
@@ -928,7 +960,8 @@ export class OpenAICompatServer {
             : 'request_not_found'
         return { ok: false, found: false, reason, request_id: params.request_id }
       }
-      return readInboxEntryPage(entry, paging)
+      return { ...readInboxEntryPage(entry, paging), phase: entry.flow.phase,
+        next_sequence: entry.flow.parts.length + 1, ...direction(entry.flow) }
     }
 
     const paging = parsePaginationArgs(params, DEFAULT_INBOX_LIST_LIMIT, MAX_INBOX_LIST_LIMIT)
@@ -981,13 +1014,39 @@ export class OpenAICompatServer {
     return { ok: true, request_id: requestId, ...outcome }
   }
 
-  progress(requestId, text) {
+  chatStatus() {
+    return this.sessions.list(this.#pending.values()).map(item => {
+      const record = this.#deliveries.get(item.request_id)
+      return record ? { ...item, delivery: record.status } : item
+    })
+  }
+
+  async control({ request_id: id, thread_id: thread, action, text, steer_version: version }) {
+    const entry = this.#pending.get(id)
+    if (!entry || !entry.thread_id || entry.thread_id !== thread) return { ok: false, reason: 'target_unavailable' }
+    if (action === 'cancel') return this.cancel(id)
+    if (action !== 'steer') return { ok: false, reason: 'unknown_action' }
+    const result = queueSteer(entry.flow, text, version)
+    if (!result.ok) return result
+    this.sessions.changed()
+    await this.#storeAdapter.upsert(serializePendingRecord(entry))
+    return result
+  }
+
+  progress(requestId, text, { phase = 'running', steer_version } = {}) {
     if (this.#cancelledIds.has(requestId)) return { ok: false, reason: 'request_cancelled' }
     const entry = this.#pending.get(requestId)
     if (!entry || entry.status !== 'pending') return { ok: false, reason: 'request_not_pending' }
+    if (!['running', 'needs_input'].includes(phase)) return { ok: false, reason: 'invalid_phase' }
     const progress = String(text || '').trim().slice(0, 1000)
     if (!progress) return { ok: false, reason: 'empty_progress' }
+    const gate = checkVersion(entry.flow, steer_version)
+    if (gate) return gate
+    entry.flow.acknowledged = entry.flow.steers.length
+    entry.flow.progress = progress
+    entry.flow.phase = phase
     entry.progressCount++
+    this.sessions.changed()
     this.telemetry?.markProgress({ requestId, sequence: entry.progressCount })
     const stream = entry.streamResponse
     if (!entry.detached && stream && !isResponseDead(stream)) {
@@ -995,25 +1054,79 @@ export class OpenAICompatServer {
         this.#detach(requestId, 'client_disconnected')
       }
     }
-    return { ok: true, request_id: requestId, sequence: entry.progressCount, ...(entry.detached ? { detached: true } : {}) }
+    const sequence = entry.progressCount
+    void this.#storeAdapter.upsert(serializePendingRecord(entry)).catch(() => {})
+    return { ok: true, request_id: requestId, sequence, ...direction(entry.flow), ...(entry.detached ? { detached: true } : {}) }
   }
 
-  async reply(requestId, text) {
+  async chunk({ request_id: id, sequence, text = '', mode = 'append', steer_version }) {
+    if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence > MAX_PARTS ||
+        !['append', 'final', 'abort'].includes(mode) || typeof text !== 'string' ||
+        text.length > MAX_REPLY_LENGTH || (mode === 'append' && !text) || (mode === 'abort' && text)) {
+      return { ok: false, reason: 'invalid_chunk' }
+    }
+    const key = receiptKey(sequence, mode, text)
+    const entry = this.#pending.get(id)
+    const duplicate = { ok: true, request_id: id, sequence, duplicate: true }
+    if (!entry) {
+      if (this.sessions.duplicate(id, key)) return duplicate
+      return { ok: false, reason: this.#cancelledIds.has(id) ? 'request_cancelled' : 'request_not_pending' }
+    }
+    const flow = entry.flow
+    const next = flow.parts.length + 1
+    const gate = checkVersion(flow, steer_version)
+    if (gate) return { ...gate, next_sequence: next }
+    if (sequence < next && mode === 'append' && flow.parts[sequence - 1] === text) {
+      return { ...duplicate, next_sequence: next }
+    }
+    if (sequence !== next) return { ok: false, reason: 'sequence_conflict', next_sequence: next }
+    if (mode === 'abort') {
+      entry.receipt = key
+      return this.cancel(id)
+    }
+    const output = flow.parts.join('') + text
+    if (output.length > MAX_REPLY_LENGTH) return { ok: false, reason: 'reply_too_long' }
+    if (mode === 'final') {
+      if (!output.trim()) return { ok: false, reason: 'empty_reply' }
+      entry.receipt = key
+      return this.reply(id, output, { steer_version, exact: true })
+    }
+    if (sequence === MAX_PARTS) return { ok: false, reason: 'final_required' }
+    flow.acknowledged = flow.steers.length
+    flow.phase = 'running'
+    flow.parts.push(text)
+    this.sessions.changed()
+    if (!entry.detached && entry.isStream) {
+      if (!safeWrite(entry.streamResponse, sseChunk(entry.completionId, entry.model, text))) {
+        this.#detach(id)
+      } else if (sequence === 1) this.telemetry?.markFirstBody?.(id)
+    }
+    await this.#storeAdapter.upsert(serializePendingRecord(entry))
+    return { ok: true, request_id: id, sequence, next_sequence: next + 1, ...direction(flow) }
+  }
+
+  async reply(requestId, text, { steer_version, exact = false } = {}) {
     if (this.#cancelledIds.has(requestId)) return { ok: false, reason: 'request_cancelled' }
     const entry = this.#pending.get(requestId)
     if (!entry || entry.status !== 'pending') {
       if (this.#deliveries.has(requestId)) return { ok: false, reason: 'already_replied' }
       return { ok: false, reason: 'request_not_pending' }
     }
-    const output = String(text || '').trim()
-    if (!output) return { ok: false, reason: 'empty_reply' }
+    const gate = checkVersion(entry.flow, steer_version)
+    if (gate) return gate
+    const prefix = entry.flow.parts.join('')
+    const output = (prefix || exact) ? String(text || '') : String(text || '').trim()
+    if (!output.startsWith(prefix)) return { ok: false, reason: 'prefix_mismatch', next_sequence: entry.flow.parts.length + 1 }
+    if (!output.trim()) return { ok: false, reason: 'empty_reply' }
     if (output.length > MAX_REPLY_LENGTH) return { ok: false, reason: 'reply_too_long' }
 
+    entry.flow.acknowledged = entry.flow.steers.length
     if (entry.detached) {
       return this.#routeDetachedReply(entry, output)
     }
 
     if (this.#tryWriteConnectedReply(entry, output)) {
+      this.telemetry?.markFirstBody?.(requestId)
       this.#finish(requestId, { text: output, written: true })
       return { ok: true, request_id: requestId }
     }

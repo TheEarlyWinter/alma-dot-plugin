@@ -100,6 +100,7 @@ export function serializePendingRecord(entry) {
     completion_id: entry.completionId,
     model: entry.model,
     progress_count: entry.progressCount || 0,
+    flow: structuredClone(entry.flow),
     created_at: entry.created_at,
     timeout_at: entry.timeoutAt ?? null,
   }

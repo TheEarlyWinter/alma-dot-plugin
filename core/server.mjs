@@ -36,6 +36,7 @@ export async function createDotServer({
   replyTimeoutSec = 0,
   pollIntervalMs = 5000,
   instantAck = true,
+  cleanContext = true,
   defaultNotifyThreadId = '',
   allowedNotifyThreadIds = [],
   latencyLogPath,
@@ -82,6 +83,7 @@ export async function createDotServer({
     publishEvent: (event, opts) => mcp.publishEvent(event, opts),
     publicBaseUrl,
     instantAck,
+    cleanContext,
     telemetry,
   })
   if (watch) {
@@ -134,14 +136,15 @@ export async function createDotServer({
       watcher: await watcher?.getWatcherHealth(),
       undelivered_events: (await watcher?.listPendingEvents())?.length ?? 0,
     }),
-    dot_progress: async ({ request_id, text }) => compat.progress(request_id, text),
-    dot_reply: async ({ request_id, text }) => compat.reply(request_id, text),
+    dot_progress: async ({ request_id, text, phase, steer_version }) => compat.progress(request_id, text, { phase, steer_version }),
+    dot_reply_chunk: args => compat.chunk(args),
+    dot_reply: ({ request_id, text, steer_version }) => compat.reply(request_id, text, { steer_version }),
   })
   await compat.restore({ deferDelivery: true })
   const server = http.createServer(async (req, res) => {
     let pathname = '/'
     try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
-    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.2.5', toolCount: Object.keys(mcp.tools).length })
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.3.0', toolCount: Object.keys(mcp.tools).length })
     if (pathname.startsWith('/v1/')) {
       if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
         return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })

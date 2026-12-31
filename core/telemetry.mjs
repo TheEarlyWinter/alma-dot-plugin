@@ -8,7 +8,7 @@ const ALLOWED_KEYS = [
   'stream', 'elapsed_ms', 'webhook_rtt_ms', 'elapsed_since_event_ms',
   'elapsed_since_webhook_done_ms', 'first_mcp_ms', 'total_ms',
   'http_status', 'delivered_count', 'rpc_method', 'tool_name',
-  'sequence', 'progress_count', 'status', 'ok', 'error',
+  'sequence', 'progress_count', 'first_body_ms', 'context_removed', 'text_length', 'status', 'ok', 'error',
 ]
 
 function roundMs(value) {
@@ -65,10 +65,11 @@ export class LatencyLogger {
     await fs.appendFile(this.filePath, line, { encoding: 'utf8', mode: 0o600 })
   }
 
-  markChatRequestIn({ requestId, stream, t0Mono = this.nowMono() }) {
+  markChatRequestIn({ requestId, stream, contextRemoved, textLength, t0Mono = this.nowMono() }) {
     this.#tracked.set(requestId, { t0Mono, requestId, webhookRttMs: undefined, firstMcpMs: undefined })
     this.#pruneTracked()
-    return this.record({ stage: 'chat_request_in', kind: 'chat', request_id: requestId, stream: Boolean(stream) })
+    return this.record({ stage: 'chat_request_in', kind: 'chat', request_id: requestId, stream: Boolean(stream),
+      context_removed: contextRemoved, text_length: textLength })
   }
 
   markWebhookStart({ eventId, kind, requestId, taskId, t0Mono, postStartMono = this.nowMono() }) {
@@ -151,6 +152,13 @@ export class LatencyLogger {
     })
   }
 
+  markFirstBody(requestId) {
+    const state = this.#tracked.get(requestId)
+    if (!state || state.firstBodyMs != null) return
+    state.firstBodyMs = roundMs(this.nowMono() - state.t0Mono)
+    this.record({ stage: 'first_body', kind: 'chat', request_id: requestId, first_body_ms: state.firstBodyMs })
+  }
+
   markFinished({ requestId, status, error, progressCount }) {
     const now = this.nowMono()
     const state = this.#tracked.get(requestId)
@@ -163,6 +171,7 @@ export class LatencyLogger {
       status,
       error,
       progress_count: progressCount,
+      first_body_ms: state?.firstBodyMs,
       webhook_rtt_ms: state?.webhookRttMs,
       first_mcp_ms: state?.firstMcpMs,
       total_ms: state?.t0Mono != null ? roundMs(now - state.t0Mono) : undefined,
@@ -180,6 +189,7 @@ export class LatencyLogger {
       webhook_rtt_ms: last.webhook_rtt_ms,
       first_mcp_ms: last.first_mcp_ms,
       total_ms: last.total_ms,
+      first_body_ms: last.first_body_ms,
     }
   }
 

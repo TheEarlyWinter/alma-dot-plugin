@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -54,6 +54,11 @@
           "minimum": 1000,
           "maximum": 60000,
           "description": "Herdr status poll interval while watched tasks exist."
+        },
+        "cleanContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove recognized Alma context envelopes from ticket-bound chat turns. Keep the message, media and earlier conversation."
         },
         "instantAck": {
           "type": "boolean",

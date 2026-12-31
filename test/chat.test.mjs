@@ -871,6 +871,181 @@ test('webhook failure clears persisted pending entry even after disconnect; no s
   }
 })
 
+async function openFlow(h, thread, messages, stream = true) {
+  const headers = { authorization: 'Bearer ' + h.apiKey, 'content-type': 'application/json' }
+  if (thread) headers['x-alma-thread-id'] = thread
+  const count = h.events.length
+  const response = fetch(h.baseUrl + '/v1/chat/completions', {
+    method: 'POST', headers, body: JSON.stringify({ messages, stream }),
+  })
+  const event = await waitFor(() => h.events[count])
+  const request_id = event.request_id
+  return { event, request_id, response,
+    chunk: (sequence, text, mode = 'append', steer_version) =>
+      h.compat.chunk({ request_id, sequence, text, mode, steer_version }),
+    control: (action, text, steer_version = 0) =>
+      h.compat.control({ action, request_id, thread_id: event.thread_id, text, steer_version }),
+  }
+}
+
+function parts(sse) {
+  return sse.split('\n').filter(line => line.startsWith('data: {'))
+    .map(line => JSON.parse(line.slice(6)).choices[0].delta.content ?? '').join('')
+}
+
+const shortInput = [{ role: 'user', content: 'hello' }]
+const envelope = '[Context: <reminder>Authoritative Local DateTime: 2026-12-31</reminder>\n\n' +
+  'PRIVATE'.repeat(2100) + ']\n\n[Message sent-at: 2026-12-31 16:32:32 Thu (Asia/Shanghai)]'
+
+test('ticket-bound Alma strips only the host envelope on every turn, preserving current body, emoji and pagination', async t => {
+  const h = await createHarness({ origins: { consume: () => 'source_1' } })
+  t.after(() => h.close())
+  const messages = [{ role: 'developer', content: 'PRIVATE' }]
+  for (let n = 0; n < 11; n++) {
+    messages.push({ role: 'user', content: envelope + '\nquestion ' + n },
+      { role: 'assistant', content: 'answer ' + n })
+  }
+  // Alma also injects a separate retrieval part before the sent-at marker.
+  const retrieval = envelope.replace(']\n\n[Message sent-at:', ']\n\n## Relevant Memories\nPRIVATE\n\nSee the other context stores you can search.\n[Message sent-at:')
+  const literal = '用户原文 😀\n[Message sent-at: 2026-12-31 00:00]\n[Context: do not strip]'
+  messages.push({ role: 'user', content: [{ type: 'text', text: retrieval }, { type: 'text', text: literal }] })
+  const a = await openFlow(h, null, messages)
+  assert.equal(a.event.text, literal)
+  assert.equal(a.event.text_truncated, false)
+  assert.equal(a.event.thread_id, 'source_1')
+  assert.equal(a.event.recent_truncated, false)
+  assert.ok(a.event.recent.includes('question 0'))
+  assert.ok(!a.event.recent.includes(literal))
+  assert.ok(!JSON.stringify(a.event).includes('PRIVATE'))
+  const full = readAllPages(h.compat, a.request_id, 80)
+  assert.equal(full.history.length, 23)
+  assert.equal(full.history.at(-1).text, literal)
+  assert.ok(!JSON.stringify(full).includes('PRIVATE'))
+  await h.compat.reply(a.request_id, 'ok')
+  assert.equal(parts(await (await a.response).text()), 'ok')
+})
+
+test('raw local clients and opted-out users retain literal context markers, malformed input remains intact', async t => {
+  const literal = envelope + '\nhello'
+  for (const options of [{}, { cleanContext: false, origins: { consume: () => 'thread_1' } }]) {
+    const h = await createHarness(options)
+    t.after(() => h.close())
+    const a = await openFlow(h, 'thread_1', [{ role: 'user', content: literal }])
+    assert.equal(readAllPages(h.compat, a.request_id).text, literal)
+    await a.control('cancel')
+    await (await a.response).text()
+  }
+  const { cleanAlmaTurns } = await import('../core/chat-history.mjs')
+  const cases = [envelope, '[Context: comment]\n\n[Message sent-at: 2026-12-31 12:00]\nhello',
+    'Example:\n' + literal, 'plain'].map(content => ({ role: 'user', content }))
+  assert.deepEqual(cleanAlmaTurns(cases), cases)
+  const image = { type: 'image_url', image_url: { url: 'local' } }
+  const [msg] = cleanAlmaTurns([{ role: 'user', content: [image, { type: 'text', text: envelope }] }])
+  assert.deepEqual(msg.content, [image])
+})
+
+test('real SSE delivers the first body before final with exact whitespace, ordered retries and a single stop', async t => {
+  const telemetry = new LatencyLogger()
+  const h = await createHarness({ telemetry, instantAck: false })
+  t.after(() => h.close())
+  const a = await openFlow(h, 'thread_a', shortInput)
+  const reader = (await a.response).body.pipeThrough(new TextDecoderStream()).getReader()
+  assert.equal((await a.chunk(2,'out of order')).next_sequence, 1)
+  assert.equal((await a.chunk(1,'')).reason, 'invalid_chunk')
+  assert.ok((await a.chunk(1,'  first 😀\n\n')).ok)
+  let sse = (await reader.read()).value
+  assert.equal(parts(sse), '  first 😀\n\n')
+  assert.equal((await a.chunk(1,'  first 😀\n\n')).duplicate, true)
+  assert.equal((await a.chunk(1,'altered')).reason, 'sequence_conflict')
+  assert.equal((await h.compat.reply(a.request_id,'replacement')).reason, 'prefix_mismatch')
+  assert.equal((await a.chunk(2,'x'.repeat(100000))).reason, 'reply_too_long')
+  const outcomes = await Promise.all([a.chunk(2,'last ', 'final'), a.chunk(2,'last ', 'final')])
+  assert.equal(outcomes.filter(x => x.duplicate).length, 1)
+  assert.equal((await a.chunk(2,'wrong', 'final')).ok, false)
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    sse += value
+  }
+  assert.equal(parts(sse), '  first 😀\n\nlast ')
+  assert.equal(sse.split('[DONE]').length, 2)
+  assert.equal(telemetry.recent().filter(x => x.stage === 'first_body').length, 1)
+  assert.ok(telemetry.lastSummary().first_body_ms <= telemetry.lastSummary().total_ms)
+  assert.ok(!JSON.stringify(telemetry.recent()).includes('😀'))
+  assert.equal(h.compat.chatStatus()[0].phase, 'completed')
+})
+
+test('same-thread steering gates stale replies, progress and chunks without affecting a parallel request', async t => {
+  const h = await createHarness()
+  t.after(() => h.close())
+  const a = await openFlow(h, 'thread_a', shortInput)
+  const b = await openFlow(h, 'thread_b', shortInput, false)
+  const id = a.request_id
+  assert.equal(h.compat.chatStatus()[0].phase, 'accepted')
+  assert.equal((await h.compat.control({ request_id: id, thread_id: 'thread_b', action: 'cancel' })).ok, false)
+  assert.equal(h.compat.progress(id,'请补充', { phase: 'needs_input' }).ok, true)
+  assert.equal(h.compat.chatStatus().find(x => x.request_id === id).phase, 'needs_input')
+  assert.equal((await a.control('steer','only blue')).steer_version, 1)
+  assert.equal((await a.control('steer','bad retry')).reason, 'stale_version')
+  assert.equal((await a.control('steer','中文',1)).steer_version, 2)
+  assert.equal(h.compat.progress(id,'old').reason, 'steering_required')
+  assert.deepEqual((await a.chunk(1,'outdated')).updates, ['only blue','中文'])
+  assert.deepEqual(h.compat.readInboxPage({ request_id: id }).updates, ['only blue','中文'])
+  assert.equal((await h.compat.reply(id,'stale', { steer_version: 1 })).reason, 'steering_required')
+  assert.ok(!JSON.stringify(h.compat.readInboxPage({ request_id: b.request_id })).includes('blue'))
+  assert.ok((await b.chunk(1,'no ')).ok)
+  assert.ok((await b.chunk(2,'bleed','final')).ok)
+  assert.equal((await (await b.response).json()).choices[0].message.content,'no bleed')
+  assert.ok((await a.chunk(1,'蓝','append',2)).ok)
+  assert.equal((await a.control('steer','add punctuation',2)).ok, true)
+  assert.deepEqual((await a.chunk(2,'色','final',2)).updates, ['add punctuation'])
+  assert.ok((await a.chunk(2,'色。','final',3)).ok)
+  assert.equal(parts(await (await a.response).text()),'蓝色。')
+  assert.equal((await a.control('cancel')).ok, false)
+  assert.equal(h.compat.chatStatus().filter(x => x.request_id === id).length, 1)
+})
+
+test('partial response and unseen updates survive restart and deliver the full text only to the bound thread', async t => {
+  const dir = await tempDir()
+  const file = path.join(dir, 'state.json')
+  const deliveries = []
+  const h = await createHarness({ store: await new StateStore(file).init() })
+  const a = await openFlow(h, 'thread_restart', shortInput)
+  await a.chunk(1,'before\n')
+  await a.control('steer','add after')
+  await (await a.response).body.cancel()
+  await waitFor(() => h.compat.chatStatus()[0].detached)
+  await h.close()
+  const h2 = await createHarness({ store: await new StateStore(file).init(), deliverReply: async row => deliveries.push(row) })
+  t.after(async () => { await h2.close(); await cleanupDir(dir) })
+  await h2.compat.restore()
+  const request_id = a.request_id
+  const page = h2.compat.readInboxPage({ request_id })
+  assert.equal(page.next_sequence, 2)
+  assert.deepEqual(page.updates, ['add after'])
+  const args = { request_id, sequence: 2, mode: 'final', text: 'after' }
+  assert.equal((await h2.compat.chunk(args)).reason, 'steering_required')
+  assert.equal((await h2.compat.chunk({ ...args, steer_version: 1 })).delivered, true)
+  assert.deepEqual(deliveries, [{request_id, thread_id:'thread_restart', text:'before\nafter'}])
+  assert.equal(h2.compat.listPendingDeliveries().length, 0)
+})
+
+test('abort and cancel win over later final, one terminal state and no further writing', async t => {
+  const h = await createHarness()
+  t.after(() => h.close())
+  for (const mode of ['abort','cancel']) {
+    const a = await openFlow(h, 'thread_a', shortInput)
+    await a.chunk(1,'prefix ')
+    const [stop, finish] = await Promise.all([mode === 'abort' ? a.chunk(2,'','abort') : a.control('cancel'), a.chunk(2,'late','final')])
+    assert.equal(stop.ok, true)
+    assert.equal(finish.reason, 'request_cancelled')
+    assert.equal(parts(await (await a.response).text()), 'prefix \n\n这条 ChatGPT Dot 请求已取消。')
+    const rows = h.compat.chatStatus().filter(x => x.request_id === a.request_id)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].phase, 'cancelled')
+  }
+})
+
 test('all chat tests clean their temporary directories', async () => {
   assert.equal(tempDirs.size, 0, `leaked temporary directories: ${[...tempDirs].join(', ')}`)
 })

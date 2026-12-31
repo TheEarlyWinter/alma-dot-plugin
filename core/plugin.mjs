@@ -1,4 +1,5 @@
 import { createAlmaRunner } from './alma-cli.mjs'
+import { bindChatPanel, panelPage } from './panel.mjs'
 import { createDotServer } from './server.mjs'
 
 function escapeHtml(value) {
@@ -98,6 +99,7 @@ export async function activate(context) {
     port: Number(await context.settings.get('port', 49725)),
     replyTimeoutSec: Number(await context.settings.get('replyTimeoutSec', 0)),
     pollIntervalMs: Number(await context.settings.get('pollIntervalMs', 5000)),
+    cleanContext: await context.settings.get('cleanContext', true),
     instantAck: await context.settings.get('instantAck', true),
     defaultNotifyThreadId: await context.settings.get('defaultNotifyThreadId', ''),
     allowedNotifyThreadIds: await context.settings.get('allowedNotifyThreadIds', []),
@@ -130,10 +132,11 @@ export async function activate(context) {
   status.show()
 
   const p = server.oauthCredentials
-  const panelHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font:14px system-ui,sans-serif;padding:24px;line-height:1.6;color:#202124}code{word-break:break-all;background:#f3f4f6;padding:3px 6px;border-radius:5px}h2{margin-top:0}.note{color:#555}</style></head><body><h2>ChatGPT Dot · Alma 本地桥</h2><p>本地 Provider：<code>chatgpt-dot / dot</code></p><p>本地兼容接口：<code>http://127.0.0.1:${server.port}/v1</code></p><p>公网 MCP 地址：<code>${escapeHtml(server.baseUrl)}/mcp</code></p><p>OAuth 用户名：<code>${escapeHtml(p.username)}</code></p><p>OAuth 强口令：<code>${escapeHtml(p.password)}</code></p><p>状态文件：<code>${escapeHtml(server.statePath)}</code></p><p class="note">Cloudflare Named Tunnel 由你单独配置到本地 loopback；不要把 /v1/* 转发到公网。</p><p class="note">在 ChatGPT 端添加 MCP 后，让 Dot 订阅 <code>dot.event</code>。没有活跃订阅时，Alma Provider 会立即提示，不会挂起等待。</p></body></html>`
+  const panelHtml = panelPage(`<p>本地 Provider：<code>chatgpt-dot / dot</code></p><p>本地兼容接口：<code>http://127.0.0.1:${server.port}/v1</code></p><p>公网 MCP 地址：<code>${escapeHtml(server.baseUrl)}/mcp</code></p><p>OAuth 用户名：<code>${escapeHtml(p.username)}</code></p><p>OAuth 强口令：<code>${escapeHtml(p.password)}</code></p><p>状态文件：<code>${escapeHtml(server.statePath)}</code></p><p class="note">Cloudflare Named Tunnel 由你单独配置到本地 loopback；不要把 /v1/* 转发到公网。</p><p class="note">在 ChatGPT 端添加 MCP 后，让 Dot 订阅 <code>dot.event</code>。没有活跃订阅时，Alma Provider 会立即提示，不会挂起等待。</p>`)
   const panelIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/></svg>'
   const panel = context.ui.createPanel({ id: 'control', title: 'ChatGPT Dot', icon: panelIcon, html: panelHtml })
 
+  const binding = bindChatPanel(panel, server.compat)
   const commandStatus = context.commands.register('status', async () => {
     const [subscriptions, tasks, inbox] = await Promise.all([
       server.mcp.activeSubscriptions(),
@@ -142,7 +145,7 @@ export async function activate(context) {
     ])
     const coverage = await monitor.refresh()
     const lastLatency = server.telemetry?.lastSummary()
-    const latencyHint = lastLatency ? ` Last turn: webhook=${lastLatency.webhook_rtt_ms ?? '?'}ms, firstMcp=${lastLatency.first_mcp_ms ?? '?'}ms, total=${lastLatency.total_ms ?? '?'}ms.` : ''
+    const latencyHint = lastLatency ? ` Last turn: webhook=${lastLatency.webhook_rtt_ms ?? '?'}ms, firstMcp=${lastLatency.first_mcp_ms ?? '?'}ms, firstBody=${lastLatency.first_body_ms ?? '?'}ms, total=${lastLatency.total_ms ?? '?'}ms.` : ''
     const message = (coverage ? coverage.details + "\n" : "") + `Provider listening on 127.0.0.1:${server.port}; active Dot subscriptions: ${subscriptions.length}; watched tasks: ${tasks.filter((task) => task.status === 'watching').length}; pending Alma chats: ${inbox.length}.${latencyHint}`
     context.ui.showNotification(message, { type: 'info', duration: 10000 })
     return { port: server.port, activeSubscriptions: subscriptions.length, watchedTasks: tasks.length, pendingRequests: inbox.length, lastLatency }
@@ -157,7 +160,7 @@ export async function activate(context) {
       if (disposed) return
       disposed = true
       monitor.dispose()
-      for (const item of [provider, status, panel, commandStatus, commandPanel]) {
+      for (const item of [provider, status, binding, panel, commandStatus, commandPanel]) {
         try { disposeOf(item)() } catch (error) { context.logger.warn(`[alma-dot-plugin] dispose failed: ${error.message}`) }
       }
       await server.close()
