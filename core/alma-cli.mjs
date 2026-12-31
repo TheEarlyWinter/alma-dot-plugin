@@ -108,16 +108,36 @@ export function createAlmaRunner({ execFileImpl = execFile, resolveCommand = res
         shell: false,
         encoding: 'utf8',
       }
-      // Optional stdin: when the caller supplies `options.stdin`, forward it as
-      // execFile's native `input` option, which writes the value to the child's
-      // stdin (UTF-8 for strings) and ends it — equivalent to
-      // `child.stdin.end(options.stdin, 'utf8')`. Kept as the standard
-      // `options.input` field so existing mock runners that accept
-      // `(file, args, options)` stay fully backward compatible: they observe
-      // `options.input === options.stdin` and can assert on it. Callers that
-      // omit `stdin` take the exact same path as before.
+      // Optional stdin. Async `child_process.execFile` silently ignores
+      // `options.input` (only `execFileSync` honors it), so the default real
+      // runner must drive the child's stdin pipe explicitly: run the raw
+      // callback form, keep the returned ChildProcess, swallow early-exit
+      // EPIPE, then `child.stdin.end(stdin, 'utf8')`. The callback's
+      // (error, stdout, stderr) triple preserves every behavior of the
+      // promisified path — timeout/kill signaling too — because both are the
+      // same underlying execFile machinery. Injected mock runners keep the
+      // historic contract: they receive `execOptions.input === options.stdin`
+      // and can assert on it. Callers omitting `stdin` take the exact same
+      // path as before on both branches.
+      const useRealStdin = execFileImpl === execFile && options.stdin !== undefined
       if (options.stdin !== undefined) execOptions.input = options.stdin
-      result = await execFileImpl(command.file, argv, execOptions)
+      if (useRealStdin) {
+        result = await new Promise((resolve, reject) => {
+          const child = nodeExecFile(command.file, argv, execOptions, (error, stdout, stderr) => {
+            if (error) {
+              error.stdout = stdout
+              error.stderr = stderr
+              reject(error)
+            } else {
+              resolve({ stdout, stderr, code: 0, signal: null })
+            }
+          })
+          child.stdin?.on('error', () => {})
+          child.stdin?.end(options.stdin, 'utf8')
+        })
+      } else {
+        result = await execFileImpl(command.file, argv, execOptions)
+      }
     } catch (error) {
       if (isTimeoutFailure(error)) throw timeoutAmbiguousError(effectiveTimeoutMs, error)
       throw error
@@ -530,7 +550,10 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
         if (useStdin) args.push('--file', '-')
         else args.push(prompt)
       }
-      const dispatchParams = useStdin ? { ...params, stdin: guarded } : params
+      // On the stdin path the CLI reads fd 0 directly and never re-parses
+      // argv flags, so the raw prompt goes through verbatim — no synthetic
+      // leading-space guard (that only makes sense for the positional path).
+      const dispatchParams = useStdin ? { ...params, stdin: prompt } : params
       return launch(dispatchParams, args, { kind: 'thread', thread_id: threadId })
     },
     async alma_thread_notify(params = {}) {

@@ -1927,8 +1927,10 @@ export class CompletionWatcher {
         // alone never trigger error backoff or alerts; a round that produced a
         // known session id anywhere clears the counter.
         await this.#resetHerdrCliHealth()
+        // NOTE before CLEAR would wipe the just-incremented counter in a
+        // mixed round (one known + one unknown task): unknown evidence wins.
         if (identityUnknownCount > 0) await this.#noteHerdrIdentityUnknown(identityUnknownCount)
-        if (sawKnownIdentity) await this.#clearHerdrIdentityUnknown()
+        else if (sawKnownIdentity) await this.#clearHerdrIdentityUnknown()
       }
     } finally {
       this.#polling = false

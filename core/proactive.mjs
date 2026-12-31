@@ -283,7 +283,7 @@ export class ProactiveMessenger {
         threadId: targetThread,
         text: cleanText,
         noContext,
-        alert: alert !== false,
+        alert: alert === 'notify' ? 'notify' : (alert !== false),
         idempotencyKey: idempotency_key,
         preferDirectHttp,
         attempts: 0,

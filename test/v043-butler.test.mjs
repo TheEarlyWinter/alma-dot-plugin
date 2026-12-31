@@ -51,6 +51,23 @@ test('createAlmaRunner forwards options.stdin as execFile input (UTF-8 stdin sem
   assert.equal(captured.options.shell, false)
 })
 
+test('createAlmaRunner delivers stdin to a REAL child process byte-for-byte (async execFile ignores options.input)', async () => {
+  // Probe child: read all of stdin and echo it verbatim to stdout. Run via
+  // the default (non-mocked) runner so the real nodeExecFile path — including
+  // the manual child.stdin.end() wiring — is exercised end to end.
+  const dir = await tempDir()
+  try {
+    const probePath = path.join(dir, 'stdin-echo-probe.mjs')
+    await fs.writeFile(probePath, "const chunks=[];for await(const c of process.stdin)chunks.push(c);process.stdout.write(Buffer.concat(chunks))\n", 'utf8')
+    const run = createAlmaRunner({ resolveCommand: () => ({ file: process.execPath, prefix: [probePath] }) })
+    const payload = `${'中文长文本 line one — 你好，世界\n'.repeat(120)}tail:${'x'.repeat(5000)}\n`
+    const result = await run(['--ignored-by-probe'], { stdin: payload })
+    assert.equal(result.code, 0)
+    assert.equal(result.stdout, payload)
+    assert.equal(Buffer.byteLength(result.stdout, 'utf8'), Buffer.byteLength(payload, 'utf8'))
+  } finally { await cleanupDir(dir) }
+})
+
 test('createAlmaRunner leaves exec options unchanged when stdin is omitted', async () => {
   let first
   let second
@@ -96,10 +113,12 @@ test('alma_thread_dispatch keeps positional args for short prompts and uses stdi
   assert.deepEqual(calls.at(-1).args, ['thread', 'spawn', 'long title', '--file', '-'])
   assert.equal(calls.at(-1).options?.stdin, long)
 
-  // Prompt that is exactly a known flag name: guarded via stdin with a leading space.
+  // Prompt that is exactly a known flag name: stdin reads fd 0 directly and
+  // never re-parses argv flags, so the raw prompt goes through verbatim —
+  // no synthetic leading-space guard on the stdin path.
   await tools.alma_thread_dispatch({ thread_id: 'mythread_12345', prompt: '--model', watch_completion: true })
   assert.deepEqual(calls.at(-1).args, ['thread', 'send', 'mythread_12345', '--file', '-'])
-  assert.equal(calls.at(-1).options?.stdin, ' --model')
+  assert.equal(calls.at(-1).options?.stdin, '--model')
 })
 
 test('alma_herdr_dispatch/send guard flag-named tasks without a -- separator and keep normal tasks intact', async () => {
@@ -264,6 +283,43 @@ test('ProactiveMessenger queues on direct 409 and records idempotency only after
     })
     assert.equal(again.deduplicated, true)
     assert.equal(posts, postsBefore)
+  } finally { await cleanupDir(dir) }
+})
+
+test('ProactiveMessenger preserves alert notify through 409 queue replay and records idempotency only after success', async () => {
+  const dir = await tempDir()
+  const store = await new StateStore(path.join(dir, 'state.json')).init()
+  try {
+    let busy = true
+    const bodies = []
+    const messenger = new ProactiveMessenger({
+      almaNotify: async () => { throw new Error('CLI fallback must not run') },
+      resolveDefaultThread: async () => 'thread_busy2',
+      almaApiBase: 'http://127.0.0.1:23001',
+      fetchImpl: async (url, options) => {
+        bodies.push(JSON.parse(options.body))
+        if (busy) return { ok: false, status: 409, json: async () => null }
+        return { ok: true, status: 200, json: async () => ({ ok: true, messageId: 'msg_notify_replay' }) }
+      },
+      store,
+    })
+    const queued = await messenger.sendMessage({
+      text: 'notify me later',
+      thread_id: 'thread_busy2',
+      alert: 'notify',
+      idempotency_key: 'busy-key-2',
+      preferDirectHttp: true,
+    })
+    assert.equal(queued.queued, true)
+    assert.equal(await store.findNotifyIdempotency('busy-key-2', 'thread_busy2'), undefined)
+
+    busy = false
+    await messenger.flushQueue('thread_busy2')
+    assert.equal(messenger.queuedCount(), 0)
+    assert.equal(bodies.at(-1).alert, 'notify')
+    const record = await store.findNotifyIdempotency('busy-key-2', 'thread_busy2')
+    assert.ok(record)
+    assert.equal(record.message_id, 'msg_notify_replay')
   } finally { await cleanupDir(dir) }
 })
 
