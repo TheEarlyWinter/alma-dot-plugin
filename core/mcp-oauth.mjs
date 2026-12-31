@@ -378,7 +378,7 @@ export class McpOAuthService {
           thread_id: str,
           in_context: { type: 'boolean', default: true },
           alert: { type: 'boolean', default: true },
-          idempotency_key: { type: 'string', maxLength: 128 },
+          idempotency_key: { type: 'string', maxLength: 128, pattern: '^[A-Za-z0-9._:-]{1,128}$' },
         }, ['text'])],
       ['alma_list_workspaces', 'List Herdr workspaces and active chats.', true, { type: 'object', properties: {}, additionalProperties: false }],
       ['alma_list_models', 'List Alma providers and models.', true, { type: 'object', properties: {}, additionalProperties: false }],
@@ -409,7 +409,7 @@ export class McpOAuthService {
           thread_id: { type: 'string' },
           text: { type: 'string', minLength: 1 },
           no_context: { type: 'boolean', default: true },
-          idempotency_key: { type: 'string', maxLength: 128 },
+          idempotency_key: { type: 'string', maxLength: 128, pattern: '^[A-Za-z0-9._:-]{1,128}$' },
         },
         required: ['text'],
         additionalProperties: false,
@@ -456,7 +456,7 @@ export class McpOAuthService {
     })
     if (message.method === 'initialize') {
       const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18'
-      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.4.2' }, instructions: this.instructions }))
+      return json(res, 200, rpcResult(id, { protocolVersion, capabilities: { tools: {}, events: {} }, serverInfo: { name: 'alma-dot-plugin', version: '0.4.3' }, instructions: this.instructions }))
     }
     if (message.method === 'server/discover') return json(res, 200, rpcError(id, -32601, 'Method not found'))
     if (message.method === 'ping') return json(res, 200, rpcResult(id, {}))

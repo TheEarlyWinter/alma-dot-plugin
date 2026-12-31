@@ -102,7 +102,7 @@ Verify local loopback health:
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.2","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.3","toolCount":24}
 ```
 
 ### 3. Expose ONLY the Public OAuth / MCP Paths (Port 443)
@@ -160,6 +160,17 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
+## What's New in 0.4.3
+
+- **Cleaner live status stream**: the dead `alma_status` SSE field is gone. `dot_progress` now travels as pre-body `reasoning_content` only, and `reasoning: false` status-bar updates (activity labels, heartbeats) no longer emit empty SSE frames.
+- **Closed replies stay closed**: retries of an already-delivered `dot_reply` / `dot_reply_chunk(mode: "final")` resolve as idempotent duplicates and release the hold window; a stale `steer_version` is always answered with `steering_required` first, and `dot_progress` for a finished request is reported as not pending (except after an explicit cancel).
+- **Flag-named prompts/titles are safe**: a task, title, or prompt that trims to a known CLI flag (for example `--model` or `--no-group`) is no longer re-parsed as a flag by `alma_herdr_dispatch`, `alma_herdr_send`, or `alma_thread_dispatch`.
+- **Long thread prompts use stdin**: `alma_thread_dispatch` sends prompts over 4000 characters (or flag-shaped ones) through the verified `--file -` stdin path, so command-line length limits and argv parsing cannot truncate or drop them.
+- **Proactive delivery hardening**: `dot_message_user` / `alma_thread_notify` dedupe shared `idempotency_key` values in-flight and across restarts, validate the key against the same pattern the MCP schema now advertises, and deliver short notices straight over loopback even when a key is supplied.
+- **Accurate watcher health**: Herdr rounds where a pane row lost its session identity no longer count as errors or trigger alerts; `watcherHealth.herdr.identityUnavailable` reports that state as a live gauge and returns to zero once identity is known again.
+
+---
+
 ## Protocol Compatibility Notes (Hard-Won Lessons)
 
 Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered five non-obvious requirements that this plugin handles out of the box:
@@ -186,7 +197,7 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fiv
 | Tool | Read-Only | Purpose |
 | --- | :---: | --- |
 | `dot_read_inbox` | Yes | Read pending Alma chat requests awaiting a Dot reply (`request_id`, text, recent non-system context). |
-| `dot_progress` | No | Stream a brief live status update (`alma_status` + pre-body `reasoning_content` + Dot-only status bar, with zero automatic popups) while waiting. |
+| `dot_progress` | No | Stream a brief live status update (pre-body `reasoning_content` + Dot-only status bar, with zero automatic popups) while waiting. |
 | `dot_reply_chunk` | No | Stream incremental paragraph chunks (`kind: "delta" | "final"`) with local smooth micro-streaming. |
 | `dot_reply` | No | Deliver the final response for a specific `request_id` back to Alma. |
 | `dot_message_user` | No | Proactively message the user in Dot's Alma DM (or a target `thread_id`), in-context by default, with busy queuing and zero automatic toast popups. |
@@ -233,7 +244,7 @@ Set `no_context: false` only if the notice should be available on the next model
 
 **Quick follow-up window (`quickFollowUpSeconds` / `quickFollowUpThreadId`)**: Enabled by default (`90s`) across all normal interactive streaming Dot chats without needing to bind any specific thread ID (`quickFollowUpThreadId: ""` or `"*"`), or optionally narrowed to one valid thread ID; set `quickFollowUpSeconds: 0` to disable globally. Each Alma reply still ends its SSE stream immediately so the chat box stays unlocked; only the MCP tool response stays open briefly per thread (up to 4 concurrent hold sessions, evicting only the oldest idle hold when full and never evicting an in-flight reply) to pass consecutive plain-text follow-ups on that thread's cloud `request_id` via `steering_required` with monotonically incrementing `steer_version`. Different threads remain strictly isolated. Non-streaming requests, attachments, images, truncated bodies/attachments, cross-thread context switches, non-adjacent edits/regenerations, or same-thread concurrent requests immediately bypass to the normal webhook path. Once a follow-up is handed off via `steering_required`, the bridge never auto-resends a duplicate webhook (avoiding repeated side effects); if unconfirmed within the pickup watchdog, the turn ends cleanly with a clear notice.
 
-**Zero automatic popups & Dot-only chrome**: Starting in `0.4.2`, the plugin emits zero automatic floating progress popups or notification toasts (for thinking progress, `needs_input`, proactive messages, or subscription expiry). The bottom Dot status bar and toolbar control button appear **only** inside ChatGPT Dot chat threads and stay hidden whenever you chat with other models.
+**Zero automatic popups & Dot-only chrome**: The plugin emits zero automatic floating progress popups or notification toasts (for thinking progress, `needs_input`, proactive messages, or subscription expiry). The bottom Dot status bar and toolbar control button appear **only** inside ChatGPT Dot chat threads and stay hidden whenever you chat with other models.
 
 An explicit `thread_id` can target any valid Alma thread. Pass the origin for task notices. Omission uses the configured default, the first legacy entry, or the sole known Dot thread. Ambiguous destinations are rejected. Long notices are split automatically. Reuse `idempotency_key` on retries.
 

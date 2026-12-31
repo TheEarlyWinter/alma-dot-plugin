@@ -639,8 +639,8 @@ test('v0.4.0 exposes all 24 MCP tools and serves read-only & proactive tools', a
   const { token } = await seedClient(server, { subscription: false })
   const health = await fetch(`${server.baseUrl}/health`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.2', toolCount: 24 })
-  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.2' })
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.3', toolCount: 24 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.3' })
 
   const { tools } = resultOf(await mcp(server, token, 'tools/list'))
   assert.equal(tools.length, 24)
@@ -698,7 +698,7 @@ test('alma_thread_notify publishes the MCP contract and uses a shell-free argume
     type: 'object',
     properties: {
       thread_id: { type: 'string' }, text: { type: 'string', minLength: 1 }, timeout_ms: { type: 'integer', minimum: 1 },
-      no_context: { type: 'boolean', default: true }, idempotency_key: { type: 'string', maxLength: 128 },
+      no_context: { type: 'boolean', default: true }, idempotency_key: { type: 'string', maxLength: 128, pattern: '^[A-Za-z0-9._:-]{1,128}$' },
     },
     required: ['text'], additionalProperties: false,
   })

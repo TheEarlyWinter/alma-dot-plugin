@@ -332,7 +332,7 @@ export async function createDotServer({
   const server = http.createServer(async (req, res) => {
     let pathname = '/'
     try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
-    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.2', toolCount: Object.keys(mcp.tools).length })
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.3', toolCount: Object.keys(mcp.tools).length })
     if (pathname.startsWith('/v1/')) {
       if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
         return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })

@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -82,7 +82,7 @@
           "default": 1200,
           "minimum": 0,
           "maximum": 30000,
-          "description": "Legacy setting retained for compatibility (automatic floating progress popups are disabled in v0.4.2; live status is shown in SSE and Dot-only status bar)."
+          "description": "Legacy setting retained for compatibility (automatic floating progress popups are disabled; live status is shown in SSE and Dot-only status bar)."
         },
         "detachedTtlMin": {
           "type": "number",
