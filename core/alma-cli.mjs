@@ -216,9 +216,11 @@ function isLowSurrogate(code) { return code >= 0xDC00 && code <= 0xDFFF }
 // Prompts longer than this (UTF-16 code units) are delivered via stdin instead
 // of a positional argv token: shorter prompts keep the historic argv shape so
 // existing exact-args unit-test assertions stay green, while long prompts avoid
-// OS command-line length limits. The official CLI exposes no `--file -` flag
-// for `thread send`/`thread spawn` (verified against `alma thread send --help`
-// / `alma thread spawn --help` on 0.4.3244), so stdin is the argv-safe fallback.
+// OS command-line length limits. Verified against the official 0.4.3244 CLI
+// bundle: `thread send`/`thread spawn` DO accept `--file <path|->` (its
+// `readPrompt` reads fd 0 for `-`); the `--help` summary just omits it. The
+// stdin path therefore emits `--file -` plus the prompt on stdin — matching
+// the host's own contract exactly — rather than relying on an empty argv tail.
 const THREAD_DISPATCH_STDIN_THRESHOLD = 4000
 // Known Alma/herdr flags that must never be swallowed as a prompt verbatim: if a
 // prompt/task trims to exactly one of these names, `rest.indexOf` on the host
@@ -509,22 +511,24 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       // Long prompts (> THREAD_DISPATCH_STDIN_THRESHOLD) or prompts that trim to
       // a known flag name would both risk host-side `rest.indexOf` flag
       // re-interpretation / OS argv limits, so the prompt travels via stdin
-      // (runner `options.stdin`, see createAlmaRunner) and the argv tail is
-      // left empty. The official CLI has no `--file -` switch for
-      // `thread send`/`thread spawn` (verified via `--help`), so no such flag
-      // token is emitted.
+      // (runner `options.stdin`, see createAlmaRunner) with an explicit
+      // `--file -` marker. Verified in the official 0.4.3244 CLI bundle:
+      // `thread send`/`thread spawn` take `--file <path|->` via `takeFlag`
+      // and `readPrompt` reads fd 0 for `-` (the `--help` summary omits it).
       const guarded = guardPromptFlag(prompt)
       const useStdin = guarded.length > THREAD_DISPATCH_STDIN_THRESHOLD || guarded !== prompt
       let args
       if (threadId) {
         args = ['thread', 'send', threadId]
         argsWithOptions(args, [['--model', model], ['--effort', effort]])
-        if (!useStdin) args.push(prompt)
+        if (useStdin) args.push('--file', '-')
+        else args.push(prompt)
       } else {
         args = ['thread', 'spawn']
         argsWithOptions(args, [['--model', model], ['--effort', effort]])
         args.push(title)
-        if (!useStdin) args.push(prompt)
+        if (useStdin) args.push('--file', '-')
+        else args.push(prompt)
       }
       const dispatchParams = useStdin ? { ...params, stdin: guarded } : params
       return launch(dispatchParams, args, { kind: 'thread', thread_id: threadId })

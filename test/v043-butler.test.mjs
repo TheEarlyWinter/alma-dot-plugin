@@ -86,18 +86,19 @@ test('alma_thread_dispatch keeps positional args for short prompts and uses stdi
   assert.deepEqual(calls.at(-1).args, ['thread', 'send', 'mythread_12345', 'short again'])
   assert.equal(calls.at(-1).options?.stdin, undefined)
 
-  // Long prompt (>4000): prompt travels via stdin, argv tail stays empty.
+  // Long prompt (>4000): prompt travels via stdin behind `--file -`
+  // (verified supported by the official 0.4.3244 CLI bundle's readPrompt).
   const long = 'x'.repeat(5000)
   await tools.alma_thread_dispatch({ thread_id: 'mythread_12345', prompt: long, watch_completion: true })
-  assert.deepEqual(calls.at(-1).args, ['thread', 'send', 'mythread_12345'])
+  assert.deepEqual(calls.at(-1).args, ['thread', 'send', 'mythread_12345', '--file', '-'])
   assert.equal(calls.at(-1).options?.stdin, long)
   await tools.alma_thread_dispatch({ prompt: long, title: 'long title', watch_completion: true })
-  assert.deepEqual(calls.at(-1).args, ['thread', 'spawn', 'long title'])
+  assert.deepEqual(calls.at(-1).args, ['thread', 'spawn', 'long title', '--file', '-'])
   assert.equal(calls.at(-1).options?.stdin, long)
 
   // Prompt that is exactly a known flag name: guarded via stdin with a leading space.
   await tools.alma_thread_dispatch({ thread_id: 'mythread_12345', prompt: '--model', watch_completion: true })
-  assert.deepEqual(calls.at(-1).args, ['thread', 'send', 'mythread_12345'])
+  assert.deepEqual(calls.at(-1).args, ['thread', 'send', 'mythread_12345', '--file', '-'])
   assert.equal(calls.at(-1).options?.stdin, ' --model')
 })
 
