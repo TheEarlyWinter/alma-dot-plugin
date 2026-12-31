@@ -6,6 +6,27 @@ import net from 'node:net'
 const FAKE_IP_FIRST = 198
 const FAKE_IP_SECOND = 18
 
+let sharedWebhookAgent = null
+
+function getWebhookAgent() {
+  if (!sharedWebhookAgent) {
+    sharedWebhookAgent = new https.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 30_000,
+      maxSockets: 8,
+      maxFreeSockets: 4,
+      scheduling: 'lifo',
+    })
+  }
+  return sharedWebhookAgent
+}
+
+export function destroyWebhookAgent() {
+  if (!sharedWebhookAgent) return
+  try { sharedWebhookAgent.destroy() } catch {}
+  sharedWebhookAgent = null
+}
+
 export function parseWebhookSecret(secret) {
   if (typeof secret !== 'string' || !secret.startsWith('whsec_')) return null
   const encoded = secret.slice(6)
@@ -198,6 +219,7 @@ async function postHttps({ callbackUrl, body, headers }) {
       port: Number(target.url.port || 443),
       path: `${target.url.pathname}${target.url.search}`,
       method: 'POST',
+      agent: getWebhookAgent(),
       headers: { ...headers, host: target.url.host },
       servername: target.hostname,
       timeout: 10000,

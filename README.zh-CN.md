@@ -20,8 +20,8 @@ ChatGPT Dot 拥有持久化云端记忆、云端电脑与已绑定的各类外�
 
 | 能力 | 实现方式 |
 | --- | --- |
-| **在 Alma 内直接与 Dot 对话** | 注册原生插件模型 `plugin:alma-dot-plugin:chatgpt-dot:dot`（可再绑成 1:1 专属机器人）。在 Alma 发消息时，插件推送签名 `dot.event (kind=chat)` webhook 唤醒云端 Dot；Dot 通过 `dot_progress` 推送实时进度，最终用 `dot_reply` 写回 Alma 聊天框。 |
-| **由 Dot 指挥本机 Alma / Herdr** | 提供 22 个 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型/线程列表与本地用量汇总、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出、打回整改，并向指定 Alma 线程发送通知。 |
+| **在 Alma 内直接与 Dot 对话** | 注册原生插件模型 `plugin:alma-dot-plugin:chatgpt-dot:dot`（可再绑成 1:1 专属机器人）。发送消息时经 keep-alive HTTPS 推送签名 `dot.event (kind=chat)` 唤醒云端 Dot；实时展示本地工具活动与 `dot_progress` 进度，支持 `dot_reply_chunk` 分段 + 本地平滑微流式输出，最终经 `dot_reply` 收尾。 |
+| **由 Dot 指挥本机 Alma / Herdr** | 提供 24 个 MCP 工具，无论你在 **Alma** 还是 **ChatGPT** 里和 Dot 对话，它都可以查看本机工作区/模型/线程列表与本地用量汇总、指定外部模型拉起 Herdr 编码会话或 Alma 线程、审阅输出、打回整改，并通过 `dot_message_user` / `alma_thread_notify` 主动发消息给你（支持可选本机审批弹窗）。 |
 | **事件驱动完工自动唤醒** | 自动监听已登记的 Alma 线程（`chat.message.didReceive` / `chat.subagent.didComplete`）与 Herdr 面板（`working -> done`），按 `(task_id, round)` 严格去重，完工后自动推送 `dot.event (kind=task_completed)` 叫醒 Dot 复审，空闲时零轮询、零额度消耗。 |
 | **100% 官方协议合规** | 完整实现 OAuth 2.1（PKCE `S256`、DCR 动态客户端注册、RFC 9207 `iss`、Refresh Token 轮换）、MCP `2025-06-18` 与 Standard Webhooks（`HMAC-SHA256`）签名及 challenge 校验。 |
 | **零第三方依赖** | 仅使用 Node.js 内置模块（`node:http`、`node:https`、`node:crypto`、`node:dns`、`node:child_process`、`node:fs`），轻量透明、易于审计。 |
@@ -102,7 +102,7 @@ curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.2.5","toolCount":22}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.0","toolCount":24}
 ```
 
 ### 3. 配置公网反代 / 隧道（严格路径白名单）
@@ -170,7 +170,7 @@ alma bot create "ChatGPT Dot" \
 
 ### 升级到 0.2.x
 
-- **在 ChatGPT 中刷新工具列表（勿断开授权）**：打开 **ChatGPT → 设置 → 插件 / 应用 → AlmaDot → 管理**，点击 **刷新（Refresh）**（**不要**断开或取消 OAuth 授权），确认全部 **22 个业务工具**（外加 ChatGPT 侧 2 个订阅管理工具）均可见且处于启用状态。
+- **在 ChatGPT 中刷新工具列表（勿断开授权）**：打开 **ChatGPT → 设置 → 插件 / 应用 → AlmaDot → 管理**，点击 **刷新（Refresh）**（**不要**断开或取消 OAuth 授权），确认全部 **24 个业务工具**（外加 ChatGPT 侧 2 个订阅管理工具）均可见且处于启用状态。
 - 事件带有 `text_truncated` 时，Dot 会按 `request_id` 与 `next_offset` 调用 `dot_read_inbox` 取全指令后再执行；检查附件和上下文后再行动；执行模型及思考档位按用户指示透传。
 - 订阅按过滤参数区分。客户端明确请求 `ttlMs: null` 时可获无期限订阅，省略默认 7 天，指定时长按请求处理。更新不会改变已有到期日。回调成功仅表示接收，不能证明 Dot 已完成复审。按事件 ID 和任务 ID 去重，并核对 `status`。
 - **双向原图与文件传输**：入站图片/文件暂存于状态目录旁的 `attachments`（有效 30 分钟，默认单件 20 MiB、单次最多 10 件且合计不超过 50 MiB），通过 `dot_read_attachment` 向 Dot 返回 MCP `ImageContent` 原图或分块文件；出站文件通过 `alma_send_file`（支持 OpenAI `_meta["openai/fileParams"]`）经受控 HTTPS 流式下载并调用 `alma send photo/file` 无损写入指定 Alma 线程。
@@ -182,8 +182,10 @@ alma bot create "ChatGPT Dot" \
 | 工具名 | 只读 | 说明 |
 | --- | :---: | --- |
 | `dot_read_inbox` | 是 | 读取等待 Dot 回复的 Alma 用户请求（含 `request_id`、正文与精简上下文，已过滤超长 system prompt）。 |
-| `dot_progress` | 否 | 向等待中的 Alma SSE 对话流推送可折叠的实时进度提示（`reasoning_content`）。 |
+| `dot_progress` | 否 | 向等待中的 Alma 对话推送实时活动状态（`alma_status` + 气泡/状态栏/可取消进度提示）。 |
+| `dot_reply_chunk` | 否 | 分段流式输出长回复（`kind: "delta" \| "final"`），配合本地平滑微流式逐段呈现。 |
 | `dot_reply` | 否 | 按精确 `request_id` 将最终回复写回对应的 Alma 对话。 |
+| `dot_message_user` | 否 | 主动发消息联系用户（默认路由到 Dot 专属 DM 且 `in_context: true`，忙时自动排队并触发提醒）。 |
 | `alma_list_workspaces` | 是 | 列出本机 Herdr 工作区与当前编码会话状态。 |
 | `alma_list_models` | 是 | 列出 Alma 已配置的模型提供方与可用模型。 |
 | `alma_list_threads` | 是 | 列出可见 Alma 线程元数据，或按关键词跨线程搜索发现目标线程。 |
@@ -304,13 +306,14 @@ alma-dot-plugin/
 npm test
 ```
 
-内置 **92 项全离线自动化测试**（分 6 个套件：`all`、`chat`、`cli`、`events`、`files`、`jobs`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知自动分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试，以及插件完整激活/释放生命周期。
+内置 **104 项全离线自动化测试**（7 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`jobs`、`v040`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、标准 Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试，以及插件完整激活/释放生命周期。ChatGPT Dot 事件继续使用普通 webhook 投递路径。
+
 
 ---
 
 ## 常见问题排查
 
-- **升级后 Dot 仍只看得到旧版工具数量**：打开 **ChatGPT → 设置 → 插件 / 应用 → AlmaDot → 管理**，点 **刷新（Refresh）**（不要断开 OAuth 授权），确认 22 个业务工具全部显示且已启用。
+- **升级后 Dot 仍只看得到旧版工具数量**：打开 **ChatGPT → 设置 → 插件 / 应用 → AlmaDot → 管理**，点 **刷新（Refresh）**（不要断开 OAuth 授权），确认 24 个业务工具全部显示且已启用。
 - **Alma 回复提示 Dot 尚未订阅 `dot.event`**：确认 ChatGPT 中已连接 `AlmaDot`，并让 Dot 订阅 `dot.event`；可在 Alma 状态栏或命令 `ChatGPT Dot: Show status` 中查看当前活跃订阅覆盖与到期时间。
 - **秒返「推送唤醒事件失败」**：检查公网隧道是否在线、`https://<你的域名>/.well-known/oauth-protected-resource` 是否返回 `200`，以及本机能否访问 `https://connectors.api.openai.com`；若订阅已被 OpenAI 返回 `410 Gone`，在 Dot 里重新订阅一次即可。
 - **ChatGPT 创建自定义 MCP 时报错**：确认入口为**标准 443 端口**的有效 HTTPS 证书，且 `/.well-known/oauth-protected-resource` 与 `/.well-known/oauth-authorization-server` 均返回 `200`。

@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -12,7 +12,9 @@
     "network:localhost",
     "network:fetch",
     "shell:execute",
-    "chat:read"
+    "chat:read",
+    "notifications",
+    "system:openExternal"
   ],
   "activationEvents": ["onStartup"],
   "contributes": {
@@ -64,6 +66,41 @@
           "type": "boolean",
           "default": true,
           "description": "Emit an immediate collapsible status update in streaming replies once the webhook reaches OpenAI."
+        },
+        "smoothStream": {
+          "type": "boolean",
+          "default": true,
+          "description": "Smoothly stream arriving long paragraphs in tiny fast slices with zero first-token delay."
+        },
+        "crossThreadContinuity": {
+          "type": "boolean",
+          "default": true,
+          "description": "Attach a bounded cross-thread continuity summary when starting a new Alma chat or switching threads."
+        },
+        "progressToastDelayMs": {
+          "type": "number",
+          "default": 1200,
+          "minimum": 0,
+          "maximum": 30000,
+          "description": "Delay before showing a live cancellable progress indicator in Alma desktop while waiting for Dot."
+        },
+        "detachedTtlMin": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "maximum": 1440,
+          "description": "Automatically prune unanswered detached pending requests older than this many minutes (0 disables)."
+        },
+        "approvalMode": {
+          "type": "string",
+          "enum": ["off", "dispatch", "all_write"],
+          "default": "off",
+          "description": "Require native Alma confirmation before Dot executes local dispatch or write tools."
+        },
+        "dotWebUrl": {
+          "type": "string",
+          "default": "https://chatgpt.com",
+          "description": "Official ChatGPT Dot URL opened when cloud approval or cloud computer takeover is needed."
         },
         "defaultNotifyThreadId": {
           "type": "string",

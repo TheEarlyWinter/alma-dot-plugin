@@ -11,6 +11,10 @@ import { OpenAICompatServer } from './openai-compat.mjs'
 import { CompletionWatcher } from './watcher.mjs'
 import { createAlmaRunner, createAlmaTools } from './alma-cli.mjs'
 import { LatencyLogger } from './telemetry.mjs'
+import { ActivityTracker } from './activity.mjs'
+import { ContinuityManager } from './continuity.mjs'
+import { ApprovalGate, ProactiveMessenger } from './proactive.mjs'
+import { destroyWebhookAgent } from './webhook.mjs'
 
 function loopbackHost(host) { return ['127.0.0.1', '::1', 'localhost'].includes(String(host).replace(/^\[|\]$/g, '').toLowerCase()) }
 function json(res, status, body) {
@@ -37,6 +41,13 @@ export async function createDotServer({
   pollIntervalMs = 5000,
   instantAck = true,
   cleanContext = true,
+  smoothStream = true,
+  crossThreadContinuity = true,
+  progressToastDelayMs = 1200,
+  detachedTtlMs = 0,
+  approvalMode = 'off',
+  dotWebUrl = 'https://chatgpt.com',
+  almaApiBase = null,
   defaultNotifyThreadId = '',
   allowedNotifyThreadIds = [],
   latencyLogPath,
@@ -48,6 +59,7 @@ export async function createDotServer({
   webhookTransport,
   callbackValidator,
   parseHerdrStatus,
+  onActivityStatusChange = null,
   context,
   watch = true,
 } = {}) {
@@ -62,8 +74,47 @@ export async function createDotServer({
   const telemetry = new LatencyLogger({ filePath: resolvedLatencyPath, enabled: telemetryEnabled })
   let watcher
   let compat
-  const mcp = new McpOAuthService({ store, baseUrl: publicBaseUrl, webhookTransport, callbackValidator, telemetry })
+  let proactive
+  const continuity = new ContinuityManager({
+    store,
+    almaApiBase: almaApiBase || '',
+    enabled: crossThreadContinuity !== false,
+  })
+  let cachedDisplayName = 'ChatGPT Dot'
+  if (almaApiBase) {
+    void continuity.discoverDotBot().then((info) => {
+      if (info?.name) cachedDisplayName = info.name
+    }).catch(() => {})
+  }
+  const getDisplayName = () => cachedDisplayName
+  const approval = new ApprovalGate({
+    mode: approvalMode,
+    ui: context?.ui || null,
+    getDisplayName,
+  })
+  const activity = new ActivityTracker({
+    ui: context?.ui || null,
+    getDisplayName,
+    progressToastDelayMs,
+    onCancel: (reqId) => { void compat?.cancel(reqId) },
+    onStatusChange: onActivityStatusChange,
+    onLabelChange: (reqId, label) => { compat?.emitLiveStatus(reqId, label, { reasoning: false }) },
+  })
+  const mcp = new McpOAuthService({
+    store,
+    baseUrl: publicBaseUrl,
+    webhookTransport,
+    callbackValidator,
+    telemetry,
+    onToolCall: ({ toolName, requestId }) => {
+      const hit = activity.markToolCall({ toolName, requestId })
+      if (hit?.requestId && hit.label && toolName !== 'dot_progress' && toolName !== 'dot_reply' && toolName !== 'dot_reply_chunk') {
+        compat?.emitLiveStatus(hit.requestId, hit.label)
+      }
+    },
+  })
   const origins = bindOrigins(context)
+  let notifyThreadId = defaultNotifyThreadId
   const files = createAttachments({ runner, dir: path.join(path.dirname(store.path), 'attachments'), ...attachmentOptions })
   await files.ready
   compat = new OpenAICompatServer({
@@ -84,6 +135,22 @@ export async function createDotServer({
     publicBaseUrl,
     instantAck,
     cleanContext,
+    smoothStream,
+    detachedTtlMs,
+    continuity,
+    onActivity: (kind, payload) => {
+      if (kind === 'start') activity.start(payload.requestId, { threadId: payload.threadId })
+      else if (kind === 'accepted') activity.markAccepted(payload.requestId)
+      else if (kind === 'progress' || kind === 'status') activity.update(payload.requestId, payload.label, { explicit: true, showToastNow: true })
+      else if (kind === 'needs_input') {
+        activity.update(payload.requestId, `等你补充：${payload.label}`, { explicit: true, showToastNow: true })
+        context?.ui?.showNotification?.(`${getDisplayName()}需要你补充或确认：${String(payload.label || '').slice(0, 100)}`, { type: 'warning', duration: 12000 })
+      } else if (kind === 'first_body') activity.markFirstBody(payload.requestId)
+      else if (kind === 'finish') {
+        activity.finish(payload.requestId)
+        if (payload.threadId) proactive?.onThreadIdle(payload.threadId)
+      }
+    },
     telemetry,
   })
   if (watch) {
@@ -104,13 +171,17 @@ export async function createDotServer({
   const allowedThreads = Array.isArray(allowedNotifyThreadIds) ? [...allowedNotifyThreadIds] : []
   async function resolveAuthorizedNotifyThread(requestedThreadId) {
     if (requestedThreadId === undefined) {
-      const configured = defaultNotifyThreadId || allowedThreads[0]
+      const configured = notifyThreadId || allowedThreads[0]
       if (configured !== undefined) {
         if (!isNotifyThreadId(configured)) throw new Error('Configured notification thread ID is invalid. Check defaultNotifyThreadId and allowedNotifyThreadIds.')
         return configured
       }
       const known = await store.read((state) => Object.keys(state.knownDotThreads || {}))
       if (known.length === 1 && isNotifyThreadId(known[0])) return known[0]
+      if (almaApiBase) {
+        const bot = await continuity.discoverDotBot().catch(() => null)
+        if (bot?.dmThreadId && isNotifyThreadId(bot.dmThreadId)) return bot.dmThreadId
+      }
       throw new Error('Specify thread_id or set defaultNotifyThreadId. No unambiguous notification target.')
     }
     if (!isNotifyThreadId(requestedThreadId)) throw new TypeError('Invalid thread_id: expected 6–101 letters, digits, underscores or hyphens, starting with a letter or digit.')
@@ -118,33 +189,87 @@ export async function createDotServer({
     if (Object.hasOwn(Object.prototype, requestedThreadId)) throw new Error('Invalid thread_id')
     return requestedThreadId
   }
+  async function resolveProactiveThread() {
+    const configured = notifyThreadId || allowedThreads[0]
+    if (configured && isNotifyThreadId(configured)) return configured
+    if (almaApiBase) {
+      const bot = await continuity.discoverDotBot().catch(() => null)
+      if (bot?.dmThreadId && isNotifyThreadId(bot.dmThreadId)) return bot.dmThreadId
+    }
+    const latest = await store.read((state) => {
+      const entries = Object.entries(state.knownDotThreads || {})
+        .filter(([id, rec]) => isNotifyThreadId(id) && Number.isFinite(Number(rec?.lastSeenAt)))
+        .sort((a, b) => Number(b[1].lastSeenAt) - Number(a[1].lastSeenAt))
+      return entries[0]?.[0]
+    })
+    if (latest) return latest
+    throw new Error('Specify thread_id or set defaultNotifyThreadId. No Dot thread found yet.')
+  }
   const almaTools = createAlmaTools({ runner, watcher, context, store, resolveAuthorizedNotifyThread })
-  mcp.setTools({
+  proactive = new ProactiveMessenger({
+    almaNotify: almaTools.alma_thread_notify,
+    resolveDefaultThread: resolveProactiveThread,
+    continuity,
+    ui: context?.ui || null,
+    getDisplayName,
+    almaApiBase: almaApiBase || '',
+  })
+  const gated = (name, fn) => async (args) => approval.guard(name, args, () => fn(args))
+  const wrappedAlmaTools = {
     ...almaTools,
-    alma_cancel_watch: async ({ task_id }) => watcher ? watcher.cancelWatch(task_id) : { ok: false, reason: 'watcher_disabled' },
+    alma_herdr_dispatch: gated('alma_herdr_dispatch', almaTools.alma_herdr_dispatch),
+    alma_herdr_send: gated('alma_herdr_send', almaTools.alma_herdr_send),
+    alma_thread_dispatch: gated('alma_thread_dispatch', almaTools.alma_thread_dispatch),
+    alma_thread_notify: async (args) => {
+      if (almaApiBase && !args?.idempotency_key && typeof args?.text === 'string' && args.text.trim().length > 0 && args.text.trim().length <= 8000) {
+        const targetThread = await resolveAuthorizedNotifyThread(args.thread_id)
+        return proactive.sendMessage({
+          text: args.text,
+          thread_id: targetThread,
+          in_context: args.no_context === false,
+          alert: true,
+          preferDirectHttp: true,
+          timeout_ms: args.timeout_ms,
+        })
+      }
+      const result = await almaTools.alma_thread_notify(args)
+      if (result?.ok) {
+        if (result.no_context === false) {
+          void continuity.recordExchange({ threadId: result.thread_id, assistantText: args?.text || '', kind: 'proactive' })
+        }
+        if (!result.deduplicated) proactive.notifyToast(args?.text || '')
+      }
+      return result
+    },
+  }
+  mcp.setTools({
+    ...wrappedAlmaTools,
+    alma_cancel_watch: gated('alma_cancel_watch', async ({ task_id }) => watcher ? watcher.cancelWatch(task_id) : { ok: false, reason: 'watcher_disabled' }),
     alma_read_message: args => readMessage(runner, args),
-    dot_read_inbox: async (args) => compat.readInboxPage(args),
+    dot_read_inbox: (args) => compat.readInboxPage(args),
     dot_read_attachment: async (args) => files.read(args),
     dot_retry_reply: async ({ request_id }) => compat.retryDelivery(request_id),
-    alma_send_file: async (args) => {
+    alma_send_file: gated('alma_send_file', async (args) => {
       if (!args.thread_id) throw new Error('Specify thread_id for the attachment')
       return files.send({ ...args, thread_id: await resolveAuthorizedNotifyThread(args.thread_id) })
-    },
+    }),
     dot_cancel_request: async ({ request_id }) => compat.cancel(request_id),
     dot_delivery_status: async () => ({
       pending: compat.listPendingDeliveries().map(({ text, ...metadata }) => metadata),
+      queued_proactive: proactive.queuedCount(),
       watcher: await watcher?.getWatcherHealth(),
       undelivered_events: (await watcher?.listPendingEvents())?.length ?? 0,
     }),
-    dot_progress: async ({ request_id, text, phase, steer_version }) => compat.progress(request_id, text, { phase, steer_version }),
-    dot_reply_chunk: args => compat.chunk(args),
+    dot_progress: ({ request_id, text, phase, steer_version }) => compat.progress(request_id, text, { phase, steer_version }),
+    dot_reply_chunk: (args) => compat.chunk(args),
     dot_reply: ({ request_id, text, steer_version }) => compat.reply(request_id, text, { steer_version }),
+    dot_message_user: (args) => proactive.sendMessage({ ...args, preferDirectHttp: Boolean(almaApiBase) }),
   })
   await compat.restore({ deferDelivery: true })
   const server = http.createServer(async (req, res) => {
     let pathname = '/'
     try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
-    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.3.0', toolCount: Object.keys(mcp.tools).length })
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.0', toolCount: Object.keys(mcp.tools).length })
     if (pathname.startsWith('/v1/')) {
       if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
         return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })
@@ -183,7 +308,15 @@ export async function createDotServer({
     mcp,
     compat,
     watcher,
+    activity,
+    continuity,
+    proactive,
+    approval,
+    dotWebUrl,
+    getDisplayName,
     server,
+    setDefaultNotifyThreadId: (value) => { notifyThreadId = typeof value === 'string' ? value : '' },
+    getDefaultNotifyThreadId: () => notifyThreadId,
     async listen() {
       if (listening) return this
       await new Promise((resolve, reject) => {
@@ -202,10 +335,14 @@ export async function createDotServer({
     async close() {
       if (watcher) await watcher.dispose()
       origins.dispose()
+      activity.dispose()
+      proactive.dispose()
       await compat.close()
       await compat.flush()
+      await store.read(() => null).catch(() => {})
       await files.dispose()
       await telemetry.flush()
+      destroyWebhookAgent()
       if (server.listening) {
         const closed = new Promise((resolve) => server.close(resolve))
         server.closeIdleConnections?.()
@@ -216,5 +353,3 @@ export async function createDotServer({
     },
   }
 }
-
-export { basePathOf, routePath }
