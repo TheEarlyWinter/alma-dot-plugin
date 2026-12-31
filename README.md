@@ -251,6 +251,24 @@ An explicit `thread_id` can target any valid Alma thread. Pass the origin for ta
 
 ---
 
+## Known Boundaries & Design Trade-offs
+
+Because this plugin strictly adheres to **official OpenAI OAuth 2.1 + MCP `2025-06-18` + MCP Events** (never private APIs, cookies, or session-token scraping), the following platform boundaries apply by design:
+
+### OpenAI / ChatGPT Side (Operate in Official ChatGPT UI When Needed)
+- **Native Dot UI controls**: The official Activity timeline, high-risk approval / consent cards, live browser preview & takeover, cloud-side pause/resume, mid-turn steering, and cloud scheduled-task management are not exposed to third-party MCP servers.
+- **Cloud turn cancellation**: `dot_cancel_request` stops local delivery and pending retries only; it cannot hard-abort an in-flight cloud Dot turn.
+- **Personal ChatGPT quota**: `alma_usage_summary` reports **local Alma usage only** (`scope: "local_alma_only"`); ChatGPT Plus / Pro personal quota is not exposed via official APIs.
+- **Full cloud history & event replay**: Official MCP does not bulk-export ChatGPT conversation history, and subscriptions use `cursor: null` (no protocol-level historical event replay).
+
+### Alma Host Side
+- **Inbound PDFs (`Alma → Dot`)**: Alma's `openai-compatible` plugin path does not forward raw PDF bytes to plugins (it replaces them with a local path notice). Images work bidirectionally (`dot_read_attachment` + `alma_send_file`), and **outbound** files/PDFs from Dot to Alma (`alma_send_file`) transfer intact original files.
+- **Lock-screen / OS push**: `alma_thread_notify` delivers through Alma thread sync (visible in the thread without triggering a model run), not native mobile/OS lock-screen push; use Alma's external notification channels when OS push is required.
+- **Interactive widgets**: `alma send widget` is omitted while local Alma servers do not expose a thread widget route.
+- **Terminal buffer & task ordering**: `alma_herdr_read` covers only output still retained in the Herdr pane buffer. The plugin blocks conflicting watches on the same target while permitting parallel targets; higher-level cross-task dependency ordering is handled by Dot.
+
+---
+
 ## Repository Structure
 
 ```text

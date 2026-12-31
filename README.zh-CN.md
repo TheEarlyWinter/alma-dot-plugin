@@ -246,6 +246,24 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
+## 已知能力边界与设计取舍
+
+本插件坚持 **100% 官方 OpenAI OAuth 2.1 + MCP `2025-06-18` + MCP Events** 路线，主动拒绝私有接口、浏览器 Cookie 或会话令牌逆向。因此存在以下明确边界：
+
+### OpenAI / ChatGPT 侧（涉及时仍在官方端操作）
+- **官方原生交互界面**：官方 Dot 的 Activity 完整时间线、高风险授权审批卡片、浏览器实时预览与接管、云端暂停/恢复、运行中插话以及云端计划任务管理，目前均未向自定义 MCP 插件开放控制接口。
+- **云端硬中断**：`dot_cancel_request` 仅取消本地等待投递与补发重试，无法强行中止云端正在执行中的 Dot 回合。
+- **ChatGPT 个人额度**：`alma_usage_summary` 仅统计**本机 Alma 用量**（`scope: "local_alma_only"`），官方未提供 ChatGPT Plus / Pro 个人额度查询接口。
+- **云端全量历史与协议回放**：官方 MCP 无法拉取全量 ChatGPT 个人历史会话，事件订阅使用 `cursor: null`（无协议级历史事件回放）。
+
+### Alma 本机侧
+- **PDF 入站（Alma → Dot）**：Alma 对 `openai-compatible` 插件通道不透传 PDF 原件字节，而是由 Alma 落本地附件目录并在正文替换为路径提示；图片支持完整双向原图传输（`dot_read_attachment` + `alma_send_file`），**Dot → Alma** 方向通过 `alma_send_file` 回传 PDF/文件则为完整原件。
+- **系统锁屏推送**：`alma_thread_notify` 走 Alma 线程同步（在线程内可见且不触发模型回复），不直接触发手机/系统锁屏推送；需要外部强提醒请结合 Alma 通知渠道。
+- **交互式 Widget**：本机 Alma 服务尚未开放线程 widget 路由，故暂不接入 `alma send widget`。
+- **终端留存与跨任务排期**：`alma_herdr_read` 仅覆盖 Herdr 终端当前保留的缓冲输出；插件负责拦截同目标监听冲突并支持多目标并行，跨任务依赖排期由 Dot 在编排层自行决定。
+
+---
+
 ## 仓库结构
 
 ```text
