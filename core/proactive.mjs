@@ -109,6 +109,7 @@ export class ProactiveMessenger {
   #almaApiBase
   #fetchImpl
   #store
+  #inflight = new Map()
   #queue = []
   #timer = null
   #flushing = false
@@ -217,6 +218,20 @@ export class ProactiveMessenger {
       ? (isNotifyThreadId(thread_id) ? thread_id : (() => { throw new TypeError('Invalid thread_id') })())
       : await this.#resolveDefaultThread()
     const noContext = in_context === false
+    // Concurrent same-key sends share one in-flight delivery (mirrors the CLI
+    // path's `pendingNotices`): without this, two racing calls could both
+    // pass the store check before either records, double-posting the notice.
+    const inflightKey = idempotency_key ? `${targetThread}:${idempotency_key}` : null
+    if (inflightKey) {
+      const pending = this.#inflight.get(inflightKey)
+      if (pending) {
+        const shared = await pending
+        if (shared && typeof shared === 'object' && !shared.queued) {
+          return { ...shared, deduplicated: true }
+        }
+        return shared
+      }
+    }
     // Direct-HTTP eligibility: only when the caller opted in via
     // `preferDirectHttp`, an API base exists, and the body fits the direct
     // limit. An idempotency key no longer forces the CLI path (which blocks
@@ -272,9 +287,10 @@ export class ProactiveMessenger {
       return result
     }
 
-    try {
-      return await deliverNow()
-    } catch (error) {
+    const operation = (async () => {
+      try {
+        return await deliverNow()
+      } catch (error) {
       const busy = error?.status === 409 || /\b(?:409|busy)\b/i.test(String(error?.message || ''))
       if (!busy) throw error
       // Target thread is currently streaming: enqueue and deliver right after the turn settles.
@@ -290,14 +306,22 @@ export class ProactiveMessenger {
         queuedAt: Date.now(),
       })
       this.#armTimer()
-      return {
-        ok: true,
-        queued: true,
-        thread_id: targetThread,
-        no_context: noContext,
-        reason: 'thread_busy_queued',
-        note: 'Target thread is currently generating; message is queued and will be delivered automatically once the turn completes.',
+        return {
+          ok: true,
+          queued: true,
+          thread_id: targetThread,
+          no_context: noContext,
+          reason: 'thread_busy_queued',
+          note: 'Target thread is currently generating; message is queued and will be delivered automatically once the turn completes.',
+        }
       }
+    })()
+    if (!inflightKey) return operation
+    this.#inflight.set(inflightKey, operation)
+    try {
+      return await operation
+    } finally {
+      if (this.#inflight.get(inflightKey) === operation) this.#inflight.delete(inflightKey)
     }
   }
 

@@ -251,6 +251,7 @@ const THREAD_DISPATCH_STDIN_THRESHOLD = 4000
 const KNOWN_PROMPT_FLAGS = new Set([
   '--workspace', '--cwd', '--pane', '--agent', '--title', '--model', '--effort',
   '--group', '--group-id', '--account', '--computer', '--new-workspace',
+  '-w', '-p', '--file', '--project', '--reasoning-effort', '--no-group',
 ])
 function guardPromptFlag(text) {
   if (typeof text !== 'string') return text
@@ -479,7 +480,10 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       if (!workspace && !cwd) throw new TypeError('workspace or cwd is required')
       const title = checkedText(params.title, 'title', { max: 200 }) || task.slice(0, 96).replace(/\s+/g, ' ')
       const args = ['herdr', 'new']
-      argsWithOptions(args, [['--workspace', workspace], ['--cwd', cwd], ['--agent', agent], ['--model', safeModel(params.model)], ['--effort', safeEffort(params.effort)], ['--title', title]])
+      // The title is a flag VALUE here (`--title <v>`); the host parses it with
+      // `rest.indexOf`, so a title that is exactly a flag name would be
+      // re-interpreted. Guard it the same way as the task tail.
+      argsWithOptions(args, [['--workspace', workspace], ['--cwd', cwd], ['--agent', agent], ['--model', safeModel(params.model)], ['--effort', safeEffort(params.effort)], ['--title', guardPromptFlag(title)]])
       // Never blindly add `--` (the official CLI does not recognize it); a task
       // that is exactly a known flag name gets a leading space instead.
       args.push(guardPromptFlag(task))
@@ -546,7 +550,12 @@ export function createAlmaTools({ runner = createAlmaRunner(), watcher, context,
       } else {
         args = ['thread', 'spawn']
         argsWithOptions(args, [['--model', model], ['--effort', effort]])
-        args.push(title)
+        // Spawn's title is positional: the host takes the FIRST remaining
+        // token as the title (after flag extraction), so a flag-named title
+        // (e.g. default title derived from a '--model' prompt) would be
+        // swallowed as a flag — `thread spawn --model --file -` errors with
+        // '--model needs a value'. Guard it like the herdr title.
+        args.push(guardPromptFlag(title))
         if (useStdin) args.push('--file', '-')
         else args.push(prompt)
       }

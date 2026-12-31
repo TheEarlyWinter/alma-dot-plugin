@@ -1744,8 +1744,10 @@ export class CompletionWatcher {
     if (!Number.isFinite(count) || count <= 0) return
     await this.store.transaction((state) => {
       ensureWatcherState(state)
-      const h = state.watcherHealth.herdr
-      h.identityUnavailable = Number(h.identityUnavailable || 0) + count
+      // Gauge, not a cumulative counter: reflects THIS round's unknown-identity
+      // task count, so a recovered or cancelled task never leaves a stale
+      // ever-growing value behind.
+      state.watcherHealth.herdr.identityUnavailable = count
     })
   }
 
@@ -1798,7 +1800,12 @@ export class CompletionWatcher {
     let hadError = false
     try {
       const watchingTasks = await this.store.read((state) => Object.values(state.tasks || {}).filter((task) => task?.kind === 'herdr' && task?.status === 'watching' && task?.pane))
-      if (!watchingTasks.length) return
+      if (!watchingTasks.length) {
+        // No watched panes left (e.g. all cancelled): the gauge must not
+        // linger at its last value forever.
+        await this.#clearHerdrIdentityUnknown()
+        return
+      }
       let result
       try {
         result = await this.runner(['herdr', 'chats'])
@@ -1820,8 +1827,8 @@ export class CompletionWatcher {
       // the task has an expected session id, but the row itself has no session
       // id (text-CLI fallback lost identity). That is neither "confirmed match"
       // nor "confirmed reuse": skip this task for this round without counting
-      // an error, without alerting, and without completing — just bump the
-      // observable `identityUnavailable` health counter until a later round
+      // an error, without alerting, and without completing — just set the
+      // observable `identityUnavailable` gauge for this round until a later
       // yields a real session id again.
       let identityUnknownCount = 0
       let sawKnownIdentity = false

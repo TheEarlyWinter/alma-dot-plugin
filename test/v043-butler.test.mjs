@@ -144,6 +144,33 @@ test('alma_herdr_dispatch/send guard flag-named tasks without a -- separator and
   assert.ok(!dispatched.includes('--'))
 })
 
+test('flag-named titles are guarded on herdr new and thread spawn (incl. switch flags)', async () => {
+  const watcher = fakeWatcher()
+  const calls = []
+  const runner = async (args, options) => {
+    calls.push({ args, options })
+    if (args[0] === 'herdr' && args[1] === 'new') return { stdout: 'created pane hc:t42\n', code: 0 }
+    if (args[0] === 'thread' && args[1] === 'spawn') return { stdout: 'thread mythread_12345\n', code: 0 }
+    return { stdout: 'raw\n', code: 0 }
+  }
+  const tools = createAlmaTools({ runner, watcher })
+
+  // herdr new: switch-flag tasks are guarded, and so is a flag-named title value.
+  await tools.alma_herdr_dispatch({ cwd: 'C:/work', agent: 'opencode', task: '--no-group', title: 'safe', watch_completion: true })
+  assert.equal(calls.at(-1).args.at(-1), ' --no-group')
+  await tools.alma_herdr_dispatch({ cwd: 'C:/work', agent: 'opencode', task: '--new-workspace', title: 'safe', watch_completion: true })
+  assert.equal(calls.at(-1).args.at(-1), ' --new-workspace')
+  await tools.alma_herdr_dispatch({ cwd: 'C:/work', agent: 'opencode', task: 'do work', title: '--title', watch_completion: true })
+  const titleIdx = calls.at(-1).args.indexOf('--title')
+  assert.equal(calls.at(-1).args[titleIdx + 1], ' --title')
+
+  // thread spawn: default title derived from a flag-named prompt must be
+  // guarded too, otherwise the host errors '--model needs a value'.
+  await tools.alma_thread_dispatch({ prompt: '--model', watch_completion: true })
+  assert.deepEqual(calls.at(-1).args, ['thread', 'spawn', ' --model', '--file', '-'])
+  assert.equal(calls.at(-1).options?.stdin, '--model')
+})
+
 // --- 2. ProactiveMessenger direct HTTP + idempotency ------------------------
 
 test('ProactiveMessenger direct HTTP honors idempotency_key via the shared store and drops naturalAssistant', async () => {
@@ -323,6 +350,32 @@ test('ProactiveMessenger preserves alert notify through 409 queue replay and rec
   } finally { await cleanupDir(dir) }
 })
 
+test('ProactiveMessenger concurrent same-key sends share one in-flight HTTP post', async () => {
+  const dir = await tempDir()
+  const store = await new StateStore(path.join(dir, 'state.json')).init()
+  try {
+    let posts = 0
+    const messenger = new ProactiveMessenger({
+      almaNotify: async () => { throw new Error('CLI fallback must not run') },
+      resolveDefaultThread: async () => 'thread_conc1',
+      almaApiBase: 'http://127.0.0.1:23001',
+      fetchImpl: async () => {
+        posts++
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        return { ok: true, status: 200, json: async () => ({ ok: true, messageId: 'msg_conc' }) }
+      },
+      store,
+    })
+    const params = { text: 'concurrent report', thread_id: 'thread_conc1', idempotency_key: 'conc-key-1', preferDirectHttp: true }
+    const [first, second] = await Promise.all([messenger.sendMessage(params), messenger.sendMessage(params)])
+    assert.equal(posts, 1)
+    assert.equal(first.message_id, 'msg_conc')
+    assert.equal(second.message_id, 'msg_conc')
+    assert.equal(first.deduplicated, false)
+    assert.equal(second.deduplicated, true)
+  } finally { await cleanupDir(dir) }
+})
+
 // --- 3. Watcher identityUnknown third state ---------------------------------
 
 function watcherWithParseStatus({ store, calls, parseStatus }) {
@@ -418,6 +471,46 @@ test('watcher still errors and alerts on a confirmed session mismatch (reuse)', 
       assert.equal(events.filter((e) => e.task_id === 'butler_task_2' && e.status === 'completed').length, 0)
       const health = await watcher.getWatcherHealth()
       assert.equal(health.herdr.identityUnavailable, 0)
+    } finally { await watcher.dispose() }
+  } finally { await cleanupDir(dir) }
+})
+
+test('watcher identityUnavailable is a per-round gauge: mixed known+unknown round, then full cancel clears', async () => {
+  const dir = await tempDir()
+  const store = await new StateStore(path.join(dir, 'state.json')).init()
+  try {
+    const calls = []
+    const events = []
+    const watcher = watcherWithParseStatus({
+      store,
+      calls,
+      parseStatus: (output, pane) => pane === 'hc:known'
+        ? { status: 'working', sessionId: 'sess_known_1', pid: null, createdAtMs: null, updatedAtMs: null }
+        : { status: 'done', sessionId: null, pid: null, createdAtMs: null, updatedAtMs: null },
+    })
+    watcher.publishEvent = async (event) => { events.push(event) }
+    await watcher.start()
+    try {
+      await watcher.registerTask({ task_id: 'butler_task_known', kind: 'herdr', pane: 'hc:known', round: 1, status: 'watching' })
+      await watcher.registerTask({ task_id: 'butler_task_unknown', kind: 'herdr', pane: 'hc:unknown', round: 1, status: 'watching' })
+      await store.transaction((state) => {
+        const known = state.tasks['butler_task_known']
+        if (known) known.paneSessionId = 'sess_known_1'
+        const unknown = state.tasks['butler_task_unknown']
+        if (unknown) { unknown.paneSessionId = 'sess_missing_1'; unknown.sawWorking = true; unknown.lastObservedStatus = 'working' }
+      })
+      // Mixed round (one known sessionId + one missing): the gauge shows this
+      // round's unknown count (1) — not 0 (clear must not win), not cumulative.
+      assert.ok(await waitFor(async () => (await watcher.getWatcherHealth()).herdr.identityUnavailable === 1))
+      assert.equal(events.filter((e) => e.status === 'watch_error').length, 0)
+      assert.equal(events.filter((e) => e.task_id === 'butler_task_unknown' && e.status === 'completed').length, 0)
+
+      // Cancel everything: with no watching panes left the gauge must clear
+      // instead of lingering at its last value. The regular poll loop drives
+      // the zero-task poll (same path a cancelled watcher takes in prod).
+      await watcher.cancelWatch('butler_task_known')
+      await watcher.cancelWatch('butler_task_unknown')
+      assert.ok(await waitFor(async () => (await watcher.getWatcherHealth()).herdr.identityUnavailable === 0))
     } finally { await watcher.dispose() }
   } finally { await cleanupDir(dir) }
 })
