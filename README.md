@@ -358,3 +358,7 @@ All offline tests run with zero external dependencies across 10 test files (`all
 [MIT](./LICENSE)
 
 [![Powered by Alma](https://alma.now/badge.svg)](https://alma.now)
+
+---
+
+Co-authored with [@TheHakimi](https://github.com/TheHakimi).
