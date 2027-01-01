@@ -1,8 +1,8 @@
 // Real-time activity tracker for AlmaDot:
 // - Translates local MCP tool calls into human-readable Chinese status lines with zero extra cloud RTT.
 // - Surfaces live status via non-intrusive channels (zero floating progress popups):
-//   1. Dynamic StatusBarItem text/tooltip (shown only in Dot chat threads)
-//   2. SSE `reasoning_content` timeline (only before body streaming starts, so text parts never fragment)
+//   Dynamic StatusBarItem text/tooltip (shown only in Dot chat threads)
+//   Dot's own progress messages are separate, user-facing reply paragraphs.
 
 const TOOL_LABELS = {
   dot_read_inbox: '正在翻看完整上下文…',
@@ -99,10 +99,10 @@ export class ActivityTracker {
     this.#emitStatus()
   }
 
-  markAccepted(requestId) {
+  markAccepted(requestId, instantAck = true) {
     const state = this.#active.get(requestId)
     if (state && !state.explicit && !state.firstBody) {
-      this.update(requestId, '等待云端回复…', { explicit: false })
+      this.update(requestId, instantAck ? '等待云端回复…' : '正在处理…', { explicit: false })
     }
   }
 

@@ -102,7 +102,7 @@ curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.4","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.5","toolCount":24}
 ```
 
 ### 3. 配置公网反代 / 隧道（严格路径白名单）
@@ -156,6 +156,11 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
+## 0.4.5 更新说明
+
+- **直接看见 Dot 的开场白**。在流式对话中，Dot 用 `dot_progress` 发来的话会立即出现在回复正文里。答案在同一个气泡里另起一段，重复的开场白只显示一次。开始发送答案分片后，新的进度不会插进句子中间。
+- **底栏显示工具和送达状态**。插件不再把这些提示写进「思考中」。90 秒快速追问会按你实际看到的完整回复匹配上一轮。
+
 ## 0.4.4 更新说明
 
 底栏只显示当前 Dot 会话的活动。连接断开后立即停止计时，迟到的回复仍可送回原会话。等待期间显示已等待的时间，收到实际进度后再显示具体内容。
@@ -198,7 +203,7 @@ alma bot create "ChatGPT Dot" \
 | 工具名 | 只读 | 说明 |
 | --- | :---: | --- |
 | `dot_read_inbox` | 是 | 读取等待 Dot 回复的 Alma 用户请求（含 `request_id`、正文与精简上下文，已过滤超长 system prompt）。 |
-| `dot_progress` | 否 | 向等待中的 Alma 对话推送实时活动状态（正文前的 `reasoning_content` 进度 + Dot 专属底部状态栏，零自动弹窗）。 |
+| `dot_progress` | 否 | 在流式答案开始前，直接在正文中显示给用户看的简短进展。 |
 | `dot_reply_chunk` | 否 | 分段流式输出长回复（`kind: "delta" \| "final"`），配合本地平滑微流式逐段呈现。 |
 | `dot_reply` | 否 | 按精确 `request_id` 将最终回复写回对应的 Alma 对话。 |
 | `dot_message_user` | 否 | 主动发消息联系用户（默认路由到 Dot 专属 DM 且 `in_context: true`，忙时自动排队，无自动弹窗打扰）。 |
@@ -236,7 +241,7 @@ alma bot create "ChatGPT Dot" \
 | `port` | `49725` | 仅监听 `127.0.0.1` 的本地端口。 |
 | `replyTimeoutSec` | `0` | 设为正数可指定等待秒数，0 不限制等待时长。 |
 | `pollIntervalMs` | `5000` | Herdr 状态轮询间隔（**仅当存在监听中的 Herdr 任务时启用**）。 |
-| `instantAck` | `true` | 流式回复中在 webhook 送达 OpenAI 后立即输出可折叠状态提示（`reasoning_content`），减少空等感。 |
+| `instantAck` | `true` | 送达后在底栏显示「等待云端回复…」。关闭时显示「正在处理…」。 |
 | `defaultNotifyThreadId` | `""` | `alma_thread_notify` 省略 `thread_id` 时使用的默认线程。 |
 | `allowedNotifyThreadIds` | `[]` | 兼容旧设置，仅用首项作为备用目标。 |
 | `quickFollowUpSeconds` | `90` | 同回合快速追问挂起秒数（`0–105`，默认 `90`），默认对所有正常流式 Dot 对话自动生效；设为 `0` 可全局关闭；支持热更新，无需重启。 |

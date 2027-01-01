@@ -365,7 +365,9 @@ test('OpenAI-compatible streaming/non-streaming return to matching Alma requests
     assert.equal((await callTool(server, auth.token, 'dot_reply', { request_id: byText['request two'], text: 'answer two' })).ok, true)
     assert.equal((await callTool(server, auth.token, 'dot_reply', { request_id: byText['request one'], text: 'answer one' })).ok, true)
     const [sse1, sse2] = await Promise.all([readSse(r1), readSse(r2)])
-    assert.match(sse1, /\[进度\] working on one/)
+    assert.match(sse1, /"content":"working on one\\n\\n"/)
+    assert.doesNotMatch(sse1, /reasoning_content|\[进度\]/)
+    assert.doesNotMatch(sse2, /working on one/)
     assert.match(sse1, /answer one/)
     assert.doesNotMatch(sse1, /answer two/)
     assert.match(sse2, /answer two/)
@@ -375,6 +377,7 @@ test('OpenAI-compatible streaming/non-streaming return to matching Alma requests
 
     const nonStreamResponsePromise = startChat('non-stream request', false)
     const nonStreamInbox = await waitFor(() => server.compat.readInbox().find((item) => item.text === 'non-stream request'))
+    await callTool(server, auth.token, 'dot_progress', { request_id: nonStreamInbox.request_id, text: 'stream only' })
     await callTool(server, auth.token, 'dot_reply', { request_id: nonStreamInbox.request_id, text: 'non-stream answer' })
     const nonStreamResponse = await nonStreamResponsePromise
     assert.equal(nonStreamResponse.status, 200)
@@ -536,7 +539,7 @@ test('Alma plugin activation registers the ChatGPT Dot provider and dispose clos
   }
 })
 
-test('latency telemetry records all stages without secrets, instant SSE ack uses reasoning_content, and direct dot_reply is instructed', async () => {
+test('latency telemetry records all stages without secrets, delivery status stays out of the answer, and direct dot_reply is instructed', async () => {
   const dir = await tempDir()
   const statePath = path.join(dir, 'state.json')
   const events = []
@@ -559,9 +562,10 @@ test('latency telemetry records all stages without secrets, instant SSE ack uses
     await callTool(server, auth.token, 'dot_reply', { request_id: reqId, text: 'clean final answer' })
     const res = await responsePromise
     const sse = await readSse(res)
-    assert.match(sse, /"reasoning_content":"已送达 ChatGPT Dot/)
-    assert.match(sse, /"reasoning_content":"\[进度\] analyzing/)
-    assert.match(sse, /"content":"clean final answer"/)
+    assert.doesNotMatch(sse, /reasoning_content|已送达 ChatGPT Dot|\[进度\]/)
+    const body = sse.split('\n').filter(line => line.startsWith('data: {'))
+      .map(line => JSON.parse(line.slice(6)).choices[0].delta.content ?? '').join('')
+    assert.equal(body, 'analyzing\n\nclean final answer')
     await server.telemetry.flush()
     const rawLog = await fs.readFile(server.latencyLogPath, 'utf8')
     assert.ok(!rawLog.includes(secretMessage), 'user prompt must never appear in latency.jsonl')
@@ -639,8 +643,8 @@ test('v0.4.0 exposes all 24 MCP tools and serves read-only & proactive tools', a
   const { token } = await seedClient(server, { subscription: false })
   const health = await fetch(`${server.baseUrl}/health`)
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.4', toolCount: 24 })
-  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.4' })
+  assert.deepEqual(await health.json(), { ok: true, provider: 'chatgpt-dot', version: '0.4.5', toolCount: 24 })
+  assert.deepEqual(resultOf(await mcp(server, token, 'initialize')).serverInfo, { name: 'alma-dot-plugin', version: '0.4.5' })
 
   const { tools } = resultOf(await mcp(server, token, 'tools/list'))
   assert.equal(tools.length, 24)

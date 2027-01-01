@@ -650,7 +650,7 @@ test('post-handoff safety: NEVER resends webhook on silence or restart; unconfir
     assert.equal(prog.request_id, cloudId)
     await delay(320) // longer than pickupTimeoutMs=220ms!
     const hold2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '慢任务最终结果', steer_version: 1 })
-    assert.equal((await s2).content, '慢任务最终结果')
+    assert.equal((await s2).content, '正在整理结果\n\n慢任务最终结果')
     assert.equal(webhooks.length, nBefore + 1)
     server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
     await hold2
@@ -820,8 +820,9 @@ test('concurrency guard: parallel requests in target DM never collide or open ov
   const sA = sendSseChat(server, [{ role: 'user', content: '并发一' }], TARGET_DM)
   const sB = sendSseChat(server, [{ role: 'user', content: '并发二' }], TARGET_DM)
   await waitFor(() => webhooks.length === 2)
-  const idA = webhooks[0].data.request_id
-  const idB = webhooks[1].data.request_id
+  // Concurrent requests may reach the transport in either order.
+  const idA = webhooks.find(event => event.data.text === '并发一').data.request_id
+  const idB = webhooks.find(event => event.data.text === '并发二').data.request_id
 
   // Answering A while B is still pending MUST NOT open a hold window.
   const rA = await callMcpHttp(server, token, 'dot_reply', { request_id: idA, text: '并发答一' })
@@ -1132,7 +1133,7 @@ test('regression (c): invalid reply/chunk/progress preserve pickup watchdog & se
   }
 })
 
-test('regression (d): steer_hold instantAck shows handoff copy without fake webhook RTT ms; normal webhook preserves RTT ms', async (t) => {
+test('regression (d): instantAck leaves both webhook and handoff replies free of transport messages', async (t) => {
   const dir = await makeTempDir()
   const webhooks = []
   const server = await createDotServer({
@@ -1154,11 +1155,12 @@ test('regression (d): steer_hold instantAck shows handoff copy without fake webh
   const s1Promise = sendSseChat(server, m1)
   const e1 = await waitFor(() => webhooks[0])
   const cloudId = e1.data.request_id
-  // Give instantAck a tick to flush on SSE #1 before replying
+  // Allow the webhook to complete before replying
   await delay(30)
   const hold = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: 'ack答一' })
   const s1 = await s1Promise
-  assert.match(s1.raw, /已送达 ChatGPT Dot（\d+ms），等待云端唤醒回复…/)
+  assert.equal(s1.content, 'ack答一')
+  assert.doesNotMatch(s1.raw, /reasoning_content|已送达 ChatGPT Dot/)
 
   const m2 = [...m1, { role: 'assistant', content: 'ack答一' }, { role: 'user', content: 'ack二' }]
   const s2Promise = sendSseChat(server, m2)
@@ -1167,7 +1169,7 @@ test('regression (d): steer_hold instantAck shows handoff copy without fake webh
   await delay(30)
   const hold2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: 'ack答二', steer_version: 1 })
   const s2 = await s2Promise
-  assert.match(s2.raw, /已转交当前 ChatGPT Dot 对话，等待续答…/)
+  assert.doesNotMatch(s2.raw, /reasoning_content|已转交当前 ChatGPT Dot 对话/)
   assert.doesNotMatch(s2.raw, /已送达 ChatGPT Dot（\d+ms）/)
   server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
   await hold2
@@ -1221,7 +1223,7 @@ test('regression (e): long history (>30 turns with recent_truncated=true) uses s
   const hold2 = callMcpHttp(server, token, 'dot_reply', { request_id: cloudId, text: '收到长历史2', steer_version: 1 })
   const s2 = await s2Promise
   assert.equal(s2.content, '收到长历史2')
-  assert.match(s2.raw, /已转交当前 ChatGPT Dot 对话，等待续答…/)
+  assert.doesNotMatch(s2.raw, /reasoning_content|已转交当前 ChatGPT Dot 对话/)
   server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
   assert.equal((await hold2).ok, true)
 

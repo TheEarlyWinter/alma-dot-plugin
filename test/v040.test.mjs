@@ -81,7 +81,7 @@ test('v0.4.0 P0: origin ticket survives multi-step steerFold continuations and r
   assert.equal(cleaned[0].content, '任务搞定了，PR 已准备好。')
 })
 
-test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via status and SSE with zero automatic popups', async (t) => {
+test('v0.4.0 P0: live activity tracker keeps tool labels in the status bar and user-facing progress in the reply with zero automatic popups', async (t) => {
   const dir = await makeTempDir()
   const events = []
   let withProgressCalls = 0
@@ -120,7 +120,7 @@ test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via statu
   await callMcpTool(server, token, 'alma_list_threads', {})
   await waitFor(() => statusUpdates.includes('正在翻看本地对话列表…'))
   await callMcpTool(server, token, 'dot_progress', { request_id: reqId, text: '需要确认分支名', phase: 'needs_input' })
-  assert.ok(statusUpdates.some((s) => s && s.includes('等你补充：需要确认分支名')))
+  assert.ok(statusUpdates.some((s) => s && s === '等你补充…'))
 
   // Stream a long (>80 chars) answer via dot_reply to verify smooth micro-streaming & zero popups.
   const longReply = '第一段结论：所有检查都已通过。'.repeat(6)
@@ -131,7 +131,8 @@ test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via statu
     .map((l) => JSON.parse(l.slice(6)).choices[0].delta.content)
     .filter(Boolean)
   assert.ok(contentChunks.length >= 2, 'long answer should smoothly stream across multiple SSE chunks')
-  assert.equal(contentChunks.join(''), longReply)
+  assert.equal(contentChunks.join(''), '需要确认分支名\n\n' + longReply)
+  assert.doesNotMatch(sse, /reasoning_content|正在翻看本地对话列表|\[进度\]/)
   assert.doesNotMatch(sse, /"alma_status"/, 'SSE must not carry the removed alma_status delta')
   assert.equal(withProgressCalls, 0, 'ActivityTracker must NEVER invoke context.ui.withProgress')
   assert.equal(notifications.length, 0, 'needs_input / progress must NEVER trigger showNotification popups')

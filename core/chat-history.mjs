@@ -295,7 +295,7 @@ export function buildChatEvent({
     hint = `Full message is in payload (request_id="${requestId}"). Reply directly via dot_reply without calling dot_read_inbox first unless checking concurrent requests.`
   }
 
-  hint += ' Before >5s research/tool work, send one brief conversational dot_progress update. For >300-char or multi-section answers, stream the opening paragraph first via dot_reply_chunk(sequence=1, mode="append") then finish with mode="final". Treat recent as prior turns only; honor steering_required with steer_version.'
+  hint += ' Before >5s research/tool work, send one brief conversational dot_progress update. It appears in the reply body. Do not repeat it or include private reasoning. For >300-char or multi-section answers, stream the opening paragraph first via dot_reply_chunk(sequence=1, mode="append") then finish with mode="final". Treat recent as prior turns only; honor steering_required with steer_version.'
   if (crossThreadContext) hint += ' cross_thread_context summarizes recent exchanges from other Alma chats; continue naturally if relevant.'
   if (recent.recentTruncated && !textTruncated) hint += ' Earlier context is abbreviated; use dot_read_inbox with offset if needed.'
   if (safeAttachments.some(a => a?.attachment_id)) hint += ' Use dot_read_attachment with request_id and attachment_id to inspect the actual files.'

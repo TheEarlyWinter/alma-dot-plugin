@@ -70,21 +70,45 @@ function sseChunk(id, model, content, finishReason = null) {
   })}\n\n`
 }
 
-function sseReasoningChunk(id, model, reasoningContent) {
-  return `data: ${JSON.stringify({
-    id,
-    object: 'chat.completion.chunk',
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{
-      index: 0,
-      delta: {
-        role: 'assistant',
-        ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
-      },
-      finish_reason: null,
-    }],
-  })}\n\n`
+const CJK_SENTENCE_END_RE = /[。！？…]["'”’）)\]]*$/
+const ASCII_SENTENCE_END_RE = /[.!?]["'”’）)\]]*$/
+const CONTINUATION_PUNCT_RE = /^[.,!?;:，。！？；：、…"'”’）)\]]/
+
+// Only strip complete opening paragraphs or sentences, never a shared word.
+// Until the first distinct text arrives, recheck the combined raw chunks so
+// a repeated opening split across chunk boundaries is displayed just once.
+function answerAfterProgress(prefix, answer, final) {
+  if (!prefix) return answer
+  const segments = prefix.trimEnd().split(/\n[ \t]*\n+/).filter(Boolean)
+  let rest = answer.replace(/^(?:[ \t]*\r?\n)+/, '')
+  while (rest) {
+    const candidate = rest.trimStart()
+    if (!final && segments.some(seg => seg.startsWith(candidate))) return ''
+    const match = segments.find(seg => {
+      if (!candidate.startsWith(seg)) return false
+      const after = candidate.slice(seg.length)
+      if (!after.trim() || /^[ \t]*\r?\n/.test(after)) return true
+      if (CONTINUATION_PUNCT_RE.test(after.trimStart())) return false
+      return CJK_SENTENCE_END_RE.test(seg) || (ASCII_SENTENCE_END_RE.test(seg) && /^[ \t]/.test(after))
+    })
+    if (!match) break
+    const after = candidate.slice(match.length)
+    rest = /^[ \t]*\r?\n/.test(after) ? after.replace(/^(?:[ \t]*\r?\n)+/, '') : after.trimStart()
+  }
+  return rest
+}
+
+export function visibleReply(progressPrefix, answer) {
+  if (!progressPrefix) return answer
+  const suffix = answerAfterProgress(progressPrefix, answer, true)
+  return suffix ? progressPrefix + suffix : progressPrefix.trimEnd()
+}
+
+function streamDelta(entry, output, delta, final) {
+  if (!entry.progressPrefix || entry.answerStarted) return delta
+  const next = answerAfterProgress(entry.progressPrefix, output, final)
+  if (next) entry.answerStarted = true
+  return next
 }
 
 // Split a long arriving paragraph into fast micro-slices for smooth native-feeling SSE rendering.
@@ -178,7 +202,6 @@ export class OpenAICompatServer {
     hasActiveSubscriptions = async () => false,
     publishEvent = async () => [],
     publicBaseUrl = 'https://dot.example.com',
-    instantAck = true,
     cleanContext = true,
     telemetry = null,
     store = null,
@@ -207,7 +230,6 @@ export class OpenAICompatServer {
     this.hasActiveSubscriptions = hasActiveSubscriptions
     this.publishEvent = publishEvent
     this.publicBaseUrl = String(publicBaseUrl).replace(/\/+$/, '')
-    this.instantAck = instantAck !== false
     this.cleanContext = cleanContext !== false
     this.telemetry = telemetry
     this.store = store
@@ -505,6 +527,9 @@ export class OpenAICompatServer {
       completionId: id,
       model,
       progressCount: 0,
+      progressPrefix: '',
+      progressLines: new Set(),
+      answerStarted: false,
       flow: session(),
     }
 
@@ -564,7 +589,6 @@ export class OpenAICompatServer {
 
     const dispatchWebhook = () => {
       if (this.#closed || !this.#pending.has(requestId)) return
-      const dispatchStartedAt = Date.now()
       void Promise.resolve()
         .then(() => this.publishEvent(event, { t0Mono, stableEventId: 'evt_' + requestId }))
         .then((results) => {
@@ -572,7 +596,6 @@ export class OpenAICompatServer {
             this.#finish(requestId, { error: 'webhook_delivery_failed' })
             return
           }
-          const viaSteerHold = Array.isArray(results) && results.some((r) => r?.ok && r?.via === 'steer_hold')
           if (!this.#closed && this.#pending.get(requestId) === entry && entry.status === 'pending') {
             entry.webhookConfirmed = true
             if (entry.flow.phase === 'queued') {
@@ -581,20 +604,6 @@ export class OpenAICompatServer {
             }
             this.#emitActivity('accepted', { requestId, threadId })
             void this.#storeAdapter.upsert(serializePendingRecord(entry)).catch(() => {})
-          }
-          if (
-            this.instantAck && entry.flow.phase === 'accepted' &&
-            entry.status === 'pending' &&
-            !entry.detached &&
-            entry.streamResponse &&
-            !isResponseDead(entry.streamResponse)
-          ) {
-            const ackLine = viaSteerHold
-              ? '已转交当前 ChatGPT Dot 对话，等待续答…\n'
-              : `已送达 ChatGPT Dot（${Math.max(1, Date.now() - dispatchStartedAt)}ms），等待云端唤醒回复…\n`
-            if (!safeWrite(entry.streamResponse, sseReasoningChunk(id, model, ackLine))) {
-              this.#detach(requestId, 'client_disconnected')
-            }
           }
         })
         .catch(() => {
@@ -628,7 +637,8 @@ export class OpenAICompatServer {
         entry.keepalive = null
       }
       if (result.detached || result.written || res.destroyed || res.writableEnded) return
-      const output = result.error ? (entry.flow.parts.length ? '\n\n' : '') + friendlyErrorText(result.error) : result.text
+      const needsErrorSep = entry.progressPrefix ? entry.answerStarted : entry.flow.parts.length > 0
+      const output = result.error ? (needsErrorSep ? '\n\n' : '') + friendlyErrorText(result.error) : result.text
       safeWrite(res, sseChunk(id, model, output))
       safeWrite(res, sseChunk(id, model, null, 'stop'))
       try { res.end('data: [DONE]\n\n') } catch {}
@@ -854,7 +864,7 @@ export class OpenAICompatServer {
     return true
   }
 
-  async #tryWriteConnectedReply(entry, output) {
+  async #tryWriteConnectedReply(entry, output, streamSuffix) {
     const res = entry.httpResponse
     if (isResponseDead(res)) return false
     if (entry.isStream) {
@@ -869,9 +879,8 @@ export class OpenAICompatServer {
           })
           res.flushHeaders?.()
         }
-        const suffix = output.slice(entry.flow.parts.join('').length)
-        if (suffix) {
-          const ok = await this.#writeStreamText(entry, suffix)
+        if (streamSuffix) {
+          const ok = await this.#writeStreamText(entry, streamSuffix)
           if (!ok) return false
         }
         if (isResponseDead(res)) return false
@@ -1013,6 +1022,9 @@ export class OpenAICompatServer {
           completionId: typeof raw.completion_id === 'string' ? raw.completion_id : `chatcmpl_${crypto.randomBytes(12).toString('hex')}`,
           model: typeof raw.model === 'string' ? raw.model : 'dot',
           progressCount: Number.isInteger(raw.progress_count) ? raw.progress_count : 0,
+          progressPrefix: '',
+          progressLines: new Set(),
+          answerStarted: false,
         }
         this.#pending.set(requestId, entry)
         this.#armEntryTimeout(entry)
@@ -1193,30 +1205,19 @@ export class OpenAICompatServer {
     this.sessions.changed()
     const label = '已收到你的补充要求，正转告云端…'
     this.#emitActivity('status', { requestId: entry.request_id, threadId, label })
-    if (!entry.detached && entry.streamResponse && !isResponseDead(entry.streamResponse) && entry.flow.parts.length === 0) {
-      safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, `[插话] ${label}\n`))
-    }
     await this.#storeAdapter.upsert(serializePendingRecord(entry))
     return { ...result, request_id: entry.request_id }
   }
 
-  // Emit a local status line (e.g. from MCP tool telemetry) into the active request's SSE stream
-  // only while no body text has started yet, so streamed prose is never split by reasoning deltas.
-  emitLiveStatus(requestId, label, { reasoning = true } = {}) {
+  // Record a local status label (e.g. from MCP tool telemetry) for session/status-bar
+  // tracking without fabricating reasoning or injecting text into the chat body.
+  emitLiveStatus(requestId, label) {
     const entry = this.#pending.get(requestId)
     if (!entry || entry.status !== 'pending' || entry.detached || !entry.streamResponse || isResponseDead(entry.streamResponse)) return false
     const clean = String(label || '').trim().slice(0, 120)
     if (!clean) return false
     entry.flow.progress = clean
     this.sessions.changed()
-    // reasoning:false is a status-bar-only update (heartbeats / activity label changes):
-    // keep local state in sync without writing anything to SSE — an empty delta frame
-    // ({ delta: { role: 'assistant' } }) is pure noise now that the status field is gone.
-    if (entry.flow.parts.length > 0 || !reasoning) return true
-    if (!safeWrite(entry.streamResponse, sseReasoningChunk(entry.completionId, entry.model, `[动态] ${clean}\n`))) {
-      this.#detach(requestId, 'client_disconnected')
-      return false
-    }
     return true
   }
 
@@ -1225,7 +1226,7 @@ export class OpenAICompatServer {
     const entry = this.#pending.get(requestId)
     if (!entry || entry.status !== 'pending') return { ok: false, reason: 'request_not_pending' }
     if (!['running', 'needs_input'].includes(phase)) return { ok: false, reason: 'invalid_phase' }
-    const progress = String(text || '').trim().slice(0, 1000)
+    const progress = String(text || '').replace(/\r\n/g, '\n').trim().slice(0, 1000)
     if (!progress) return { ok: false, reason: 'empty_progress' }
     const gate = checkVersion(entry.flow, steer_version)
     if (gate) return gate
@@ -1239,10 +1240,16 @@ export class OpenAICompatServer {
     })
     this.telemetry?.markProgress({ requestId, sequence: entry.progressCount })
     const stream = entry.streamResponse
-    // Do not inject reasoning_content after body paragraphs have started streaming.
+    // Stream dot_progress as natural body paragraphs only before formal body chunks start.
     if (!entry.detached && stream && !isResponseDead(stream) && entry.flow.parts.length === 0) {
-      if (!safeWrite(stream, sseReasoningChunk(entry.completionId, entry.model, `[进度] ${progress}\n`))) {
-        this.#detach(requestId, 'client_disconnected')
+      if (!entry.progressLines.has(progress) && entry.progressPrefix.length + progress.length + 2 <= MAX_REPLY_LENGTH) {
+        const segment = `${progress}\n\n`
+        if (safeWrite(stream, sseChunk(entry.completionId, entry.model, segment))) {
+          entry.progressLines.add(progress)
+          entry.progressPrefix += segment
+        } else {
+          this.#detach(requestId, 'client_disconnected')
+        }
       }
     }
     const sequence = entry.progressCount
@@ -1295,7 +1302,8 @@ export class OpenAICompatServer {
         this.telemetry?.markFirstBody?.(id)
         this.#emitActivity('first_body', { requestId: id, threadId: entry.thread_id })
       }
-      if (!(await this.#writeStreamText(entry, text))) {
+      const streamText = streamDelta(entry, output, text, false)
+      if (!(await this.#writeStreamText(entry, streamText))) {
         this.#detach(id)
       }
     }
@@ -1337,8 +1345,9 @@ export class OpenAICompatServer {
     this.telemetry?.markFirstBody?.(requestId)
     this.#emitActivity('first_body', { requestId, threadId: entry.thread_id })
     const res = entry.httpResponse
-    const suffix = output.slice(entry.flow.parts.join('').length)
-    const fastSync = !entry.isStream || !this.smoothStream || !suffix || suffix.length <= 80
+    const rawSuffix = output.slice(prefix.length)
+    const streamSuffix = entry.isStream ? streamDelta(entry, output, rawSuffix, true) : rawSuffix
+    const fastSync = !entry.isStream || !this.smoothStream || !streamSuffix || streamSuffix.length <= 80
     let wrote = false
     if (fastSync) {
       if (!isResponseDead(res)) {
@@ -1354,7 +1363,7 @@ export class OpenAICompatServer {
               })
               res.flushHeaders?.()
             }
-            if (suffix) res.write(sseChunk(entry.completionId, entry.model, suffix))
+            if (streamSuffix) res.write(sseChunk(entry.completionId, entry.model, streamSuffix))
             res.write(sseChunk(entry.completionId, entry.model, null, 'stop'))
             res.end('data: [DONE]\n\n')
             wrote = true
@@ -1367,7 +1376,7 @@ export class OpenAICompatServer {
         }
       }
     } else {
-      wrote = await this.#tryWriteConnectedReply(entry, output)
+      wrote = await this.#tryWriteConnectedReply(entry, output, streamSuffix)
     }
     if (wrote) {
       this.#finish(requestId, { text: output, written: true })
@@ -1450,6 +1459,7 @@ export class OpenAICompatServer {
       history: entry.history,
       partsCount: entry.flow.parts.length,
       partsPrefix: entry.flow.parts.join(''),
+      progressPrefix: entry.progressPrefix || '',
       flow: { steers: entry.flow.steers.slice(), acknowledged: entry.flow.acknowledged },
     }
   }

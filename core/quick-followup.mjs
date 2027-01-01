@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { session, queueSteer, checkVersion, direction } from './chat-session.mjs'
 import { isNotifyThreadId } from './state.mjs'
+import { visibleReply } from './openai-compat.mjs'
 
 export const DEFAULT_QUICK_FOLLOWUP_SECONDS = 90
 export const MAX_QUICK_FOLLOWUP_SECONDS = 105
@@ -44,7 +45,7 @@ const NON_ACTIVITY_TOOLS = new Set([
 ])
 
 export const FOLLOWUP_STEER_HINT =
-  'The user sent a follow-up message in the same conversation after your previous reply was already delivered. Apply updates while preserving user intent and existing permissions. Call dot_reply (or dot_progress / dot_reply_chunk) with the same request_id and the latest steer_version. Output ONLY the new reply for the latest updates; do not repeat the previous reply.'
+  'The user sent a follow-up message in the same conversation after your previous reply was already delivered. Apply updates while preserving user intent and existing permissions. Call dot_reply (or dot_progress / dot_reply_chunk) with the same request_id and the latest steer_version. Output ONLY the new reply for the latest updates; do not repeat the previous reply. Before answer chunks, dot_progress is a visible paragraph. Do not repeat it in the answer.'
 
 function clampNumber(value, min, max, fallback) {
   const n = Number(value)
@@ -778,7 +779,7 @@ export class QuickFollowUpBridge {
       const nextTurn = {
         historyLength: localMeta.history.length,
         historyDigest: digestHistoryPrefix(localMeta.history),
-        replyText: cleanText,
+        replyText: visibleReply(localMeta.progressPrefix, cleanText),
       }
       const steerGate = await this.#openHoldIfEligible({
         cloudId: request_id,
@@ -819,7 +820,7 @@ export class QuickFollowUpBridge {
         lastTurn: {
           historyLength: preMeta.history.length,
           historyDigest: digestHistoryPrefix(preMeta.history),
-          replyText: preMeta.partsPrefix ? String(text ?? '') : String(text ?? '').trim(),
+          replyText: visibleReply(preMeta.progressPrefix, preMeta.partsPrefix ? String(text ?? '') : String(text ?? '').trim()),
         },
         calledVersion: preMeta.flow.steers.length === 0 ? steer_version : preMeta.flow.steers.length,
         verified,
@@ -928,7 +929,7 @@ export class QuickFollowUpBridge {
         lastTurn: {
           historyLength: localMeta.history.length,
           historyDigest: digestHistoryPrefix(localMeta.history),
-          replyText: fullReplyText,
+          replyText: visibleReply(localMeta.progressPrefix, fullReplyText),
         },
         calledVersion: cur.flow.steers.length,
         existingSession: cur,
@@ -955,7 +956,7 @@ export class QuickFollowUpBridge {
         lastTurn: {
           historyLength: preMeta.history.length,
           historyDigest: digestHistoryPrefix(preMeta.history),
-          replyText: preMeta.partsPrefix + String(args.text ?? ''),
+          replyText: visibleReply(preMeta.progressPrefix, preMeta.partsPrefix + String(args.text ?? '')),
         },
         calledVersion: preMeta.flow.steers.length === 0 ? args.steer_version : preMeta.flow.steers.length,
         verified,

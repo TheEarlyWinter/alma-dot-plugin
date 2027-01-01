@@ -102,7 +102,7 @@ Verify local loopback health:
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.4","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.5","toolCount":24}
 ```
 
 ### 3. Expose ONLY the Public OAuth / MCP Paths (Port 443)
@@ -160,6 +160,11 @@ alma bot create "ChatGPT Dot" \
 
 ---
 
+## What's New in 0.4.5
+
+- **Read Dot's opening lines immediately.** In streaming chats, `dot_progress` appears in the reply body. The answer continues in a new paragraph in the same bubble. Repeated openings appear once. Later progress updates never interrupt answer chunks.
+- **Delivery and tool activity stay in the status bar.** The plugin no longer sends synthetic reasoning. The 90-second follow-up window matches the full reply as displayed.
+
 ## What's New in 0.4.4
 
 The status bar now follows the active Dot thread. A disconnected request stops its timer immediately and can still deliver a late reply to its original thread. While waiting, the timer shows elapsed time without guessing what Dot is doing.
@@ -202,7 +207,7 @@ Real-world testing against OpenAI's ChatGPT Dot & MCP Events stack uncovered fiv
 | Tool | Read-Only | Purpose |
 | --- | :---: | --- |
 | `dot_read_inbox` | Yes | Read pending Alma chat requests awaiting a Dot reply (`request_id`, text, recent non-system context). |
-| `dot_progress` | No | Stream a brief live status update (pre-body `reasoning_content` + Dot-only status bar, with zero automatic popups) while waiting. |
+| `dot_progress` | No | Show a brief user-facing paragraph in the streaming reply before answer chunks begin. |
 | `dot_reply_chunk` | No | Stream incremental paragraph chunks (`kind: "delta" | "final"`) with local smooth micro-streaming. |
 | `dot_reply` | No | Deliver the final response for a specific `request_id` back to Alma. |
 | `dot_message_user` | No | Proactively message the user in Dot's Alma DM (or a target `thread_id`), in-context by default, with busy queuing and zero automatic toast popups. |
@@ -240,7 +245,7 @@ Set `no_context: false` only if the notice should be available on the next model
 | `port` | `49725` | Loopback-only (`127.0.0.1`) HTTP listener port. |
 | `replyTimeoutSec` | `0` | Optional reply deadline in seconds. Zero disables the deadline. |
 | `pollIntervalMs` | `5000` | Herdr status poll interval (active **only** while watched Herdr tasks exist). |
-| `instantAck` | `true` | Emit an immediate collapsible `reasoning_content` status update in streaming replies once the webhook reaches OpenAI. |
+| `instantAck` | `true` | Show a waiting-for-reply label in the status bar on delivery. When disabled, use a generic working label. |
 | `defaultNotifyThreadId` | `""` | Default Alma thread when `alma_thread_notify` omits `thread_id`. |
 | `allowedNotifyThreadIds` | `[]` | Legacy fallback targets. Only the first entry is used. |
 | `quickFollowUpSeconds` | `90` | Hold window in seconds (`0–105`, default `90`) for reusing the cloud Dot turn on consecutive plain-text follow-ups across normal Dot chats. Set to `0` to disable globally. Live-configurable without restart. |

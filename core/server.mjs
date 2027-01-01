@@ -171,7 +171,6 @@ export async function createDotServer({
     hasActiveSubscriptions: (kind) => mcp.hasActiveSubscriptions(kind),
     publishEvent: (event, opts) => quickFollowUp ? quickFollowUp.interceptPublishEvent(event, opts) : publishChatEvent(event, opts),
     publicBaseUrl,
-    instantAck,
     cleanContext,
     smoothStream,
     detachedTtlMs,
@@ -183,10 +182,11 @@ export async function createDotServer({
     onActivity: (kind, payload) => {
       if (kind === 'start') activity.start(payload.requestId, { threadId: payload.threadId })
       else if (kind === 'detached') activity.finish(payload.requestId)
-      else if (kind === 'accepted') activity.markAccepted(payload.requestId)
-      else if (kind === 'progress' || kind === 'status') activity.update(payload.requestId, payload.label, { explicit: true })
+      else if (kind === 'accepted') activity.markAccepted(payload.requestId, instantAck)
+      else if (kind === 'progress') activity.update(payload.requestId, '正在处理…')
+      else if (kind === 'status') activity.update(payload.requestId, payload.label, { explicit: true })
       else if (kind === 'needs_input') {
-        activity.update(payload.requestId, `等你补充：${payload.label}`, { explicit: true })
+        activity.update(payload.requestId, '等你补充…')
       } else if (kind === 'first_body') activity.markFirstBody(payload.requestId)
       else if (kind === 'finish') {
         activity.finish(payload.requestId)
@@ -332,7 +332,7 @@ export async function createDotServer({
   const server = http.createServer(async (req, res) => {
     let pathname = '/'
     try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname } catch {}
-    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.4', toolCount: Object.keys(mcp.tools).length })
+    if (pathname === '/health' && req.method === 'GET') return json(res, 200, { ok: true, provider: 'chatgpt-dot', version: '0.4.5', toolCount: Object.keys(mcp.tools).length })
     if (pathname.startsWith('/v1/')) {
       if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']) {
         return json(res, 403, { error: { message: 'Loopback direct access only', type: 'permission_error' } })

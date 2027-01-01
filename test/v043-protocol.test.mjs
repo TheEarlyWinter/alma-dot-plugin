@@ -221,7 +221,7 @@ test('v0.4.3 protocol: dot_message_user copy drops the false Alma alert promise;
   assert.equal(dispatch.inputSchema.additionalProperties, false)
 })
 
-test('v0.4.3 protocol: SSE reasoning deltas no longer emit the dead alma_status field', async (t) => {
+test('v0.4.3 protocol: progress goes into content and never into reasoning or alma_status', async (t) => {
   const dir = await makeTempDir()
   const webhooks = []
   const server = await createDotServer(holdServerConfig(dir, webhooks, { quickFollowUpSeconds: 0 }))
@@ -239,14 +239,14 @@ test('v0.4.3 protocol: SSE reasoning deltas no longer emit the dead alma_status 
   assert.equal(reply.ok, true)
 
   const sse = await ssePromise
-  assert.equal(sse.content, '查完了。')
-  assert.match(sse.raw, /"reasoning_content":"\[进度\] 正在翻看本地对话\\n"/)
+  assert.equal(sse.content, '正在翻看本地对话\n\n查完了。')
+  assert.doesNotMatch(sse.raw, /reasoning_content|\[进度\]/)
   assert.equal(sse.raw.includes('alma_status'), false)
 
   const deltas = sse.raw.split('\n')
     .filter((line) => line.startsWith('data: {'))
     .map((line) => JSON.parse(line.slice(6)).choices[0].delta)
-  assert.ok(deltas.some((delta) => typeof delta.reasoning_content === 'string'))
+  assert.ok(deltas.some((delta) => typeof delta.content === 'string'))
   for (const delta of deltas) assert.equal('alma_status' in delta, false)
 
   const source = await fs.readFile(new URL('../core/openai-compat.mjs', import.meta.url), 'utf8')
@@ -271,7 +271,7 @@ test('v0.4.3 protocol: emitLiveStatus with reasoning:false updates progress only
   const row = server.compat.chatStatus().find((r) => r.request_id === requestId)
   assert.equal(row.progress, '心跳状态')
 
-  // reasoning:true (default) still streams its reasoning line before body paragraphs start.
+  // Legacy callers cannot turn a local status line into assistant content.
   assert.equal(server.compat.emitLiveStatus(requestId, '翻看本地对话', { reasoning: true }), true)
 
   const reply = await callMcpHttp(server, token, 'dot_reply', { request_id: requestId, text: '好了。' })
@@ -280,7 +280,7 @@ test('v0.4.3 protocol: emitLiveStatus with reasoning:false updates progress only
   assert.equal(sse.content, '好了。')
 
   assert.equal(sse.raw.includes('心跳状态'), false, 'reasoning:false status must never reach the SSE stream')
-  assert.match(sse.raw, /"reasoning_content":"\[动态\] 翻看本地对话\\n"/)
+  assert.doesNotMatch(sse.raw, /reasoning_content|翻看本地对话/)
 
   const deltas = sse.raw.split('\n')
     .filter((line) => line.startsWith('data: {'))
@@ -294,6 +294,108 @@ test('v0.4.3 protocol: emitLiveStatus with reasoning:false updates progress only
       )
     }
   }
+})
+
+test('progress is visible before the answer arrives without consuming a chunk number', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer(holdServerConfig(dir, webhooks, { instantAck: true, quickFollowUpSeconds: 0 }))
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+  const response = fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
+    method: 'POST', signal: AbortSignal.timeout(8000),
+    headers: { authorization: `Bearer ${server.localApiKey}`, 'content-type': 'application/json', 'x-alma-thread-id': TARGET_DM },
+    body: JSON.stringify({ model: 'dot', stream: true, messages: [{ role: 'user', content: '查一下' }] }),
+  })
+  const { data: { request_id } } = await waitFor(() => webhooks[0])
+  const send = (name, args) => callMcpHttp(server, token, name, { request_id, ...args })
+  const opening = '我先核对一下。'
+  assert.ok((await send('dot_progress', { text: opening })).ok)
+  const reader = (await response).body.pipeThrough(new TextDecoderStream()).getReader()
+  let raw = ''
+  while (!raw.includes(opening)) {
+    const { done, value } = await reader.read()
+    assert.equal(done, false)
+    raw += value
+  }
+  assert.match(raw, /"content":"我先核对一下。/)
+  assert.doesNotMatch(raw, /reasoning_content|\[DONE\]/)
+  assert.ok((await send('dot_progress', { text: opening })).ok)
+  assert.ok((await send('dot_progress', { text: '找到记录了。' })).ok)
+  const first = { sequence: 1, mode: 'append', text: '一共' }
+  assert.ok((await send('dot_reply_chunk', first)).ok)
+  assert.ok((await send('dot_reply_chunk', first)).duplicate)
+  assert.ok((await send('dot_progress', { text: '分片之间的进度' })).ok)
+  assert.ok((await send('dot_reply_chunk', { sequence: 2, mode: 'final', text: '三条。' })).ok)
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    raw += value
+  }
+  const content = raw.split('\n').filter(l => l.startsWith('data: {'))
+    .map(l => JSON.parse(l.slice(6)).choices[0].delta.content ?? '').join('')
+  assert.equal(content, '我先核对一下。\n\n找到记录了。\n\n一共三条。')
+  assert.doesNotMatch(raw, /reasoning_content|分片之间的进度/)
+})
+
+test('streamed openings deduplicate exact repeats, preserve shared words and handle smooth long replies', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer(holdServerConfig(dir, webhooks, { smoothStream: true, quickFollowUpSeconds: 0 }))
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+  const long = '核对好了，原记录都在。'.repeat(12)
+  for (const [opening, chunks, expected] of [
+    ['我看看。', ['我看看。'], '我看看。'],
+    ['好', ['好', '的，收到。'], '好\n\n好的，收到。'],
+    ['我看看。', ['我看看。\r\n\r\n' + long], '我看看。\n\n' + long],
+    ['我看看。', ['我看', '看。', '查到了。'], '我看看。\n\n查到了。'],
+  ]) {
+    const idx = webhooks.length
+    const reading = sendSseChat(server, [{ role: 'user', content: 'case ' + idx }])
+    const { data: { request_id } } = await waitFor(() => webhooks[idx])
+    assert.ok((await callMcpHttp(server, token, 'dot_progress', { request_id, text: opening })).ok)
+    for (const [i, text] of chunks.slice(0, -1).entries()) {
+      assert.ok((await callMcpHttp(server, token, 'dot_reply_chunk', { request_id, sequence: i + 1, mode: 'append', text })).ok)
+    }
+    assert.ok((await callMcpHttp(server, token, 'dot_reply', { request_id, text: chunks.join('') })).ok)
+    assert.equal((await reading).content.trimEnd(), expected)
+  }
+})
+
+test('progress paragraphs preserve three adjacent turns over one webhook for replies and chunks', async (t) => {
+  const dir = await makeTempDir()
+  const webhooks = []
+  const server = await createDotServer(holdServerConfig(dir, webhooks, { quickFollowUpSeconds: 5, quickFollowUpThreadId: TARGET_DM }))
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const { token } = await seedOfficialAuth(server)
+  const m1 = [{ role: 'user', content: '查一下' }]
+  const first = sendSseChat(server, m1)
+  const { data: { request_id } } = await waitFor(() => webhooks[0])
+  const send = (name, args) => callMcpHttp(server, token, name, { request_id, ...args })
+  await send('dot_progress', { text: '先看看。' })
+  const hold1 = send('dot_reply', { text: '先看看。\n\n找到了。' })
+  const a = (await first).content
+  assert.equal(a, '先看看。\n\n找到了。')
+  const m2 = [...m1, { role: 'assistant', content: a }, { role: 'user', content: '多少条？' }]
+  const second = sendSseChat(server, m2)
+  assert.equal((await hold1).reason, 'steering_required')
+  assert.equal((await send('dot_progress', { text: '过期', steer_version: 0 })).reason, 'steering_required')
+  assert.ok((await send('dot_progress', { text: '我数一下。', steer_version: 1 })).ok)
+  assert.ok((await send('dot_reply_chunk', { sequence: 1, mode: 'append', text: '我数', steer_version: 1 })).ok)
+  const hold2 = send('dot_reply_chunk', { sequence: 2, mode: 'final', text: '一下。两条。', steer_version: 1 })
+  const b = (await second).content
+  assert.equal(b, '我数一下。\n\n两条。')
+  const third = sendSseChat(server, [...m2, { role: 'assistant', content: b }, { role: 'user', content: '好' }])
+  assert.equal((await hold2).reason, 'steering_required')
+  const hold3 = send('dot_reply', { text: '收到', steer_version: 2 })
+  assert.equal((await third).content, '收到')
+  assert.equal(webhooks.length, 1)
+  server.setQuickFollowUpConfig({ quickFollowUpSeconds: 0 })
+  await hold3
 })
 
 test('v0.4.3 hold window: duplicate dot_reply_chunk(final) is idempotent, append/abort stay request_not_pending, stale versions are gated first', async (t) => {

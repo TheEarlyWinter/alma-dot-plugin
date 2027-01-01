@@ -1,7 +1,7 @@
 {
   "id": "alma-dot-plugin",
   "name": "Alma Dot",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Connect ChatGPT Dot to Alma as a local provider and MCP Events integration.",
   "author": "TheEarlyWinter",
   "main": "main.ts",
@@ -65,7 +65,7 @@
         "instantAck": {
           "type": "boolean",
           "default": true,
-          "description": "Emit an immediate collapsible status update in streaming replies once the webhook reaches OpenAI."
+          "description": "Show the delivery acknowledgement in the active Dot status bar while waiting for a reply."
         },
         "smoothStream": {
           "type": "boolean",
@@ -82,7 +82,7 @@
           "default": 1200,
           "minimum": 0,
           "maximum": 30000,
-          "description": "Legacy setting retained for compatibility (automatic floating progress popups are disabled; live status is shown in SSE and Dot-only status bar)."
+          "description": "Legacy setting retained for compatibility (automatic floating progress popups are disabled; tool activity appears in the Dot status bar)."
         },
         "detachedTtlMin": {
           "type": "number",

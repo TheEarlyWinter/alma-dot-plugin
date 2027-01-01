@@ -1000,7 +1000,7 @@ test('same-thread steering gates stale replies, progress and chunks without affe
   assert.equal((await a.control('steer','add punctuation',2)).ok, true)
   assert.deepEqual((await a.chunk(2,'色','final',2)).updates, ['add punctuation'])
   assert.ok((await a.chunk(2,'色。','final',3)).ok)
-  assert.equal(parts(await (await a.response).text()),'蓝色。')
+  assert.equal(parts(await (await a.response).text()),'请补充\n\n蓝色。')
   assert.equal((await a.control('cancel')).ok, false)
   assert.equal(h.compat.chatStatus().filter(x => x.request_id === id).length, 1)
 })
