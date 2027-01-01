@@ -1740,26 +1740,12 @@ export class CompletionWatcher {
     }
   }
 
-  async #noteHerdrIdentityUnknown(count = 1) {
-    if (!Number.isFinite(count) || count <= 0) return
-    await this.store.transaction((state) => {
+  async #setHerdrIdentityUnknown(count) {
+    const previous = await this.store.read(state => Number(state.watcherHealth?.herdr?.identityUnavailable || 0))
+    if (previous === count) return
+    await this.store.transaction(state => {
       ensureWatcherState(state)
-      // Gauge, not a cumulative counter: reflects THIS round's unknown-identity
-      // task count, so a recovered or cancelled task never leaves a stale
-      // ever-growing value behind.
       state.watcherHealth.herdr.identityUnavailable = count
-    })
-  }
-
-  async #clearHerdrIdentityUnknown() {
-    const needsClear = await this.store.read((state) => {
-      const h = state.watcherHealth?.herdr
-      return Boolean(h && Number(h.identityUnavailable || 0) > 0)
-    })
-    if (!needsClear) return
-    await this.store.transaction((state) => {
-      ensureWatcherState(state)
-      state.watcherHealth.herdr.identityUnavailable = 0
     })
   }
 
@@ -1803,7 +1789,7 @@ export class CompletionWatcher {
       if (!watchingTasks.length) {
         // No watched panes left (e.g. all cancelled): the gauge must not
         // linger at its last value forever.
-        await this.#clearHerdrIdentityUnknown()
+        await this.#setHerdrIdentityUnknown(0)
         return
       }
       let result
@@ -1831,7 +1817,6 @@ export class CompletionWatcher {
       // observable `identityUnavailable` gauge for this round until a later
       // yields a real session id again.
       let identityUnknownCount = 0
-      let sawKnownIdentity = false
       for (const task of watchingTasks) {
         if (this.#disposed) return
         const row = this.#parseHerdrRow(output, task.pane)
@@ -1844,7 +1829,6 @@ export class CompletionWatcher {
           unavailable.push(task)
           continue
         }
-        if (row.sessionId) sawKnownIdentity = true
         if (row.sessionId && !expected && row.status === 'working') {
           await this.store.transaction(state => {
             const current = state.tasks[task.task_id]
@@ -1926,18 +1910,13 @@ export class CompletionWatcher {
           readError,
         })
       }
+      // A missing or reused pane must not mask unknown identities on other panes.
+      await this.#setHerdrIdentityUnknown(identityUnknownCount)
       if (unavailable.length) {
         hadError = true
         await this.#recordHerdrCliError('Pane missing, unrecognized or session changed. Verify before resuming.', unavailable)
       } else {
-        // No confirmed reuse/missing pane this round. Identity-unknown tasks
-        // alone never trigger error backoff or alerts; a round that produced a
-        // known session id anywhere clears the counter.
         await this.#resetHerdrCliHealth()
-        // NOTE before CLEAR would wipe the just-incremented counter in a
-        // mixed round (one known + one unknown task): unknown evidence wins.
-        if (identityUnknownCount > 0) await this.#noteHerdrIdentityUnknown(identityUnknownCount)
-        else if (sawKnownIdentity) await this.#clearHerdrIdentityUnknown()
       }
     } finally {
       this.#polling = false

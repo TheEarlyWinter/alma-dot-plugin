@@ -167,6 +167,7 @@ alma bot create "ChatGPT Dot" \
 - **Flag-named prompts/titles are safe**: a task, title, or prompt that trims to a known CLI flag (for example `--model` or `--no-group`) is no longer re-parsed as a flag by `alma_herdr_dispatch`, `alma_herdr_send`, or `alma_thread_dispatch`.
 - **Long thread prompts use stdin**: `alma_thread_dispatch` sends prompts over 4000 characters (or flag-shaped ones) through the verified `--file -` stdin path, so command-line length limits and argv parsing cannot truncate or drop them.
 - **Proactive delivery hardening**: `dot_message_user` / `alma_thread_notify` dedupe shared `idempotency_key` values in-flight and across restarts, validate the key against the same pattern the MCP schema now advertises, and deliver short notices straight over loopback even when a key is supplied.
+- **Busy threads**: Notifications that receive HTTP 409 stay in memory for up to 30 minutes while the plugin runs. Polling slows after 30 seconds. A Dot turn ending triggers a prompt retry. The queue holds 32 notices and rejects overflow. Reloading clears pending notices.
 - **Accurate watcher health**: Herdr rounds where a pane row lost its session identity no longer count as errors or trigger alerts; `watcherHealth.herdr.identityUnavailable` reports that state as a live gauge and returns to zero once identity is known again.
 
 ---
@@ -329,7 +330,7 @@ alma-dot-plugin/
 npm test
 ```
 
-All offline tests run with zero external dependencies across 8 test files (`all`, `chat`, `cli`, `events`, `files`, `jobs`, `quick-followup`, `v040`). They cover OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, standard webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, plugin activation/disposal, and the per-thread quick follow-up `steering_required` bridge. ChatGPT Dot events use the ordinary webhook delivery path whenever quick follow-up is disabled or bypassed.
+All offline tests run with zero external dependencies across 10 test files (`all`, `chat`, `cli`, `events`, `files`, `jobs`, `quick-followup`, `v040`, `v043-butler`, `v043-protocol`). They cover OAuth 2.1 persistence and PKCE/DCR/RFC 9207/CSP, MCP Events `ttlMs` lifecycle and secret rotation, JSON-RPC integer error codes, standard webhook HMAC signing/Fake-IP/SSRF/410 removal, bidirectional image/file staging and native HTTPS transport, long-text/log paging, detached reply recovery across disconnects/restarts, chunked thread notices with idempotency, thread discovery and local usage summary, durable watcher outbox retries, plugin activation/disposal, and the per-thread quick follow-up `steering_required` bridge. ChatGPT Dot events use the ordinary webhook delivery path whenever quick follow-up is disabled or bypassed.
 
 
 ---

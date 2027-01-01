@@ -376,6 +376,78 @@ test('ProactiveMessenger concurrent same-key sends share one in-flight HTTP post
   } finally { await cleanupDir(dir) }
 })
 
+test('a 48s turn retains its queued notice and idle bypasses backoff, with bounded expiry', async () => {
+  let now = 0
+  let busy = true
+  let attempts = 0
+  const messenger = new ProactiveMessenger({
+    now: () => now,
+    almaNotify: async () => assert.fail('unexpected CLI fallback'),
+    fetchImpl: async () => {
+      attempts++
+      if (busy) return { status: 409 }
+      return { status: 200, ok: true, json: async () => ({ ok: true, messageId: 'late' }) }
+    },
+  })
+  const args = { thread_id: 'thread_slow', text: 'slow report', idempotency_key: 'slow-key', preferDirectHttp: true }
+  try {
+    await messenger.sendMessage(args)
+    await messenger.sendMessage(args)
+    assert.equal(messenger.queuedCount(), 1)
+    for (now = 2000; now <= 48000; now += 2000) await messenger.flushQueue()
+    assert.equal(attempts, 17)
+    assert.equal(messenger.queuedCount(), 1)
+    busy = false
+    await messenger.flushQueue(args.thread_id)
+    assert.equal(attempts, 18)
+    assert.equal(messenger.queuedCount(), 0)
+    busy = true
+    await messenger.sendMessage({ ...args, idempotency_key: 'expire-key' })
+    now += 30 * 60_000
+    await messenger.flushQueue()
+    assert.equal(messenger.queuedCount(), 0)
+    assert.equal(attempts, 19)
+  } finally {
+    messenger.dispose()
+  }
+})
+
+test('busy queue replay and a concurrent retry share the same keyed delivery', async () => {
+  const dir = await tempDir()
+  const store = await new StateStore(path.join(dir, 'state.json')).init()
+  let posts = 0
+  let markStarted, unblock
+  const started = new Promise(resolve => { markStarted = resolve })
+  const release = new Promise(resolve => { unblock = resolve })
+  const messenger = new ProactiveMessenger({
+    store,
+    almaNotify: async () => assert.fail('unexpected CLI fallback'),
+    fetchImpl: async () => {
+      if (++posts === 1) return { status: 409 }
+      markStarted()
+      await release
+      return { status: 200, ok: true, json: async () => ({ ok: true, messageId: 'replayed' }) }
+    },
+  })
+  try {
+    const args = { thread_id: 'thread_race', text: 'one report', idempotency_key: 'race-key', preferDirectHttp: true }
+    assert.equal((await messenger.sendMessage(args)).queued, true)
+    const replay = messenger.flushQueue()
+    await started
+    const retry = messenger.sendMessage(args)
+    unblock()
+    const [, receipt] = await Promise.all([replay, retry])
+    assert.equal(posts, 2, 'one busy attempt plus exactly one accepted delivery')
+    assert.equal(receipt.deduplicated, true)
+    assert.equal(receipt.message_id, 'replayed')
+    assert.equal(messenger.queuedCount(), 0)
+  } finally {
+    unblock()
+    messenger.dispose()
+    await cleanupDir(dir)
+  }
+})
+
 // --- 3. Watcher identityUnknown third state ---------------------------------
 
 function watcherWithParseStatus({ store, calls, parseStatus }) {
@@ -473,6 +545,29 @@ test('watcher still errors and alerts on a confirmed session mismatch (reuse)', 
       assert.equal(health.herdr.identityUnavailable, 0)
     } finally { await watcher.dispose() }
   } finally { await cleanupDir(dir) }
+})
+
+test('watcher counts unknown identities even when another pane has been reused', async () => {
+  const dir = await tempDir()
+  const store = await new StateStore(path.join(dir, 'state.json')).init()
+  const watcher = watcherWithParseStatus({
+    store, calls: [],
+    parseStatus: (_, pane) => ({ status: 'working', sessionId: pane === 'hc:old' ? 'reused' : null }),
+  })
+  try {
+    await store.transaction(state => {
+      for (const id of ['old', 'unknown']) {
+        state.tasks[id] = { task_id: id, kind: 'herdr', pane: 'hc:' + id, round: 1,
+          status: 'watching', paneSessionId: 'expected_' + id }
+      }
+    })
+    await watcher.start()
+    assert.ok(await waitFor(async () => (await watcher.getWatcherHealth()).herdr.consecutiveErrors > 0))
+    assert.equal((await watcher.getWatcherHealth()).herdr.identityUnavailable, 1)
+  } finally {
+    await watcher.dispose()
+    await cleanupDir(dir)
+  }
 })
 
 test('watcher identityUnavailable is a per-round gauge: mixed known+unknown round, then full cancel clears', async () => {

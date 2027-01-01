@@ -8,7 +8,8 @@ import { isNotifyThreadId } from './state.mjs'
 
 const MAX_BUSY_QUEUE = 32
 const BUSY_RETRY_INTERVAL_MS = 2000
-const BUSY_MAX_ATTEMPTS = 15
+const BUSY_QUEUE_TTL_MS = 30 * 60_000
+const BUSY_SLOW_RETRY_MS = 30_000
 // Same validator as `alma_thread_notify` in alma-cli.mjs: a malformed
 // idempotency key must fail with TypeError before any HTTP/CLI traffic.
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/
@@ -110,6 +111,7 @@ export class ProactiveMessenger {
   #fetchImpl
   #store
   #inflight = new Map()
+  #now
   #queue = []
   #timer = null
   #flushing = false
@@ -124,7 +126,9 @@ export class ProactiveMessenger {
     almaApiBase = process.env.ALMA_API_URL || 'http://127.0.0.1:23001',
     fetchImpl = globalThis.fetch,
     store = null,
+    now = Date.now,
   } = {}) {
+    this.#now = now
     this.#almaNotify = almaNotify
     this.#resolveDefaultThread = resolveDefaultThread
     this.#continuity = continuity
@@ -210,7 +214,11 @@ export class ProactiveMessenger {
     }
   }
 
-  async sendMessage({ text, thread_id, in_context = true, alert = true, idempotency_key, timeout_ms, preferDirectHttp = false } = {}) {
+  async sendMessage(args = {}) {
+    return this.#send(args, false)
+  }
+
+  async #send({ text, thread_id, in_context = true, alert = true, idempotency_key, timeout_ms, preferDirectHttp = false }, replay) {
     if (typeof text !== 'string' || !text.trim()) throw new TypeError('text must not be empty')
     this.#validateIdempotencyKey(idempotency_key)
     const cleanText = text.trim()
@@ -291,28 +299,33 @@ export class ProactiveMessenger {
       try {
         return await deliverNow()
       } catch (error) {
-      const busy = error?.status === 409 || /\b(?:409|busy)\b/i.test(String(error?.message || ''))
-      if (!busy) throw error
-      // Target thread is currently streaming: enqueue and deliver right after the turn settles.
-      if (this.#queue.length >= MAX_BUSY_QUEUE) this.#queue.shift()
-      this.#queue.push({
-        threadId: targetThread,
-        text: cleanText,
-        noContext,
-        alert: alert === 'notify' ? 'notify' : (alert !== false),
-        idempotencyKey: idempotency_key,
-        preferDirectHttp,
-        attempts: 0,
-        queuedAt: Date.now(),
-      })
-      this.#armTimer()
+        const busy = error?.status === 409 || /\b(?:409|busy)\b/i.test(String(error?.message || ''))
+        if (!busy) throw error
+        // A replay already owns a queue slot. Preserve its original retry budget.
+        const queued = idempotency_key && this.#queue.some(item =>
+          item.threadId === targetThread && item.idempotencyKey === idempotency_key)
+        if (!replay && !queued) {
+          if (this.#queue.length >= MAX_BUSY_QUEUE) throw new Error('Notification queue full. Retry later.')
+          this.#queue.push({
+            threadId: targetThread,
+            text: cleanText,
+            noContext,
+            alert,
+            idempotencyKey: idempotency_key,
+            preferDirectHttp,
+            timeout_ms,
+            queuedAt: this.#now(),
+            nextRetryAt: 0,
+          })
+          this.#armTimer()
+        }
         return {
           ok: true,
           queued: true,
           thread_id: targetThread,
           no_context: noContext,
           reason: 'thread_busy_queued',
-          note: 'Target thread is currently generating; message is queued and will be delivered automatically once the turn completes.',
+          note: 'Thread busy. Delivery will retry for up to 30 minutes while the plugin is running.',
         }
       }
     })()
@@ -337,50 +350,30 @@ export class ProactiveMessenger {
     try {
       const remaining = []
       for (const item of this.#queue) {
-        if (onlyThreadId && item.threadId !== onlyThreadId) {
+        const now = this.#now()
+        if (now - item.queuedAt >= BUSY_QUEUE_TTL_MS) continue
+        // An idle event bypasses the slower polling cadence for long turns.
+        if (onlyThreadId ? item.threadId !== onlyThreadId : now < item.nextRetryAt) {
           remaining.push(item)
           continue
         }
-        item.attempts++
         try {
-          // Queue replay re-checks dedupe first: a key recorded by a racing
-          // successful send must not post twice. Recording happens only
-          // after a successful delivery below.
-          if (item.idempotencyKey) {
-            const cached = await this.#findIdempotencyRecord(item.idempotencyKey, item.threadId)
-            if (cached) continue
+          // Use the same in-flight key and durable receipt check as a fresh send.
+          const result = await this.#send({
+            thread_id: item.threadId,
+            text: item.text,
+            in_context: !item.noContext,
+            alert: item.alert,
+            idempotency_key: item.idempotencyKey,
+            preferDirectHttp: item.preferDirectHttp,
+            timeout_ms: item.timeout_ms,
+          }, true)
+          if (result.queued) {
+            if (now - item.queuedAt >= BUSY_SLOW_RETRY_MS) item.nextRetryAt = now + BUSY_SLOW_RETRY_MS
+            remaining.push(item)
           }
-          let result = null
-          if (item.preferDirectHttp && this.#almaApiBase && item.text.length <= DIRECT_HTTP_MAX_TEXT) {
-            result = await this.#tryDirectHttpNotify({
-              threadId: item.threadId,
-              text: item.text,
-              noContext: item.noContext,
-              alert: item.alert === 'notify' ? 'notify' : item.alert,
-            })
-            if (result && item.idempotencyKey) {
-              await this.#recordIdempotency(item.idempotencyKey, item.threadId, result.message_id ?? null)
-            }
-          }
-          if (!result) {
-            result = await this.#almaNotify({
-              thread_id: item.threadId,
-              text: item.text,
-              no_context: item.noContext,
-              ...(item.idempotencyKey ? { idempotency_key: item.idempotencyKey } : {}),
-            })
-          }
-          if (!item.noContext && this.#continuity) {
-            await this.#continuity.recordExchange({
-              threadId: item.threadId,
-              assistantText: item.text,
-              kind: 'proactive',
-            })
-          }
-          if (item.alert && !result.deduplicated) this.notifyToast(item.text)
-        } catch (error) {
-          const busy = error?.status === 409 || /\b(?:409|busy)\b/i.test(String(error?.message || ''))
-          if (busy && item.attempts < BUSY_MAX_ATTEMPTS) remaining.push(item)
+        } catch {
+          // Only a busy thread is eligible for automatic retry.
         }
       }
       this.#queue = remaining

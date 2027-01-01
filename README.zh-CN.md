@@ -163,6 +163,7 @@ alma bot create "ChatGPT Dot" \
 - **以 flag 命名的任务/标题不再被吞**：任务、标题或 prompt 去空白后若恰好是已知 CLI flag（如 `--model`、`--no-group`），`alma_herdr_dispatch`、`alma_herdr_send`、`alma_thread_dispatch` 不会再把它当参数重新解析。
 - **长线程 prompt 走 stdin**：`alma_thread_dispatch` 对超过 4000 字（或形似 flag）的 prompt 改走已验证的 `--file -` 标准输入通道，命令行长度限制和参数解析都截不断、丢不了。
 - **主动投递去重加固**：`dot_message_user` / `alma_thread_notify` 对相同 `idempotency_key` 做并发与跨重启去重，校验规则与 MCP schema 新增的 `pattern` 完全一致；带 key 的短通知也优先直连回环投递。
+- **忙碌会话的通知**：遇到 HTTP 409 后，插件在内存中保留通知并重试，最长 30 分钟。等待超过 30 秒后降低轮询频率，Dot 回合结束时优先重试。队列最多容纳 32 条，满时拒收新通知，重载会清空未投递的通知。
 - **监听健康度更准确**：Herdr 某轮里面板行丢失会话标识时不再计为错误或触发告警，`watcherHealth.herdr.identityUnavailable` 以实时量值反映该状态，恢复已知标识后自动归零。
 
 ---
@@ -324,7 +325,7 @@ alma-dot-plugin/
 npm test
 ```
 
-内置全离线自动化测试（8 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`jobs`、`quick-followup`、`v040`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、标准 Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试、插件完整激活/释放生命周期，以及同回合 `steering_required` 快速追问桥接。未启用或旁路条件下，ChatGPT Dot 事件继续使用普通 webhook 投递路径。
+内置全离线自动化测试（10 个测试文件：`all`、`chat`、`cli`、`events`、`files`、`jobs`、`quick-followup`、`v040`、`v043-butler`、`v043-protocol`），零外部依赖，覆盖 OAuth 2.1 持久化与 PKCE/DCR/RFC 9207/CSP、MCP Events `ttlMs` 与密钥轮换、JSON-RPC 整数错误码、标准 Webhook HMAC 验签 / Fake-IP / SSRF / 410 自动摘除、双向图片与文件暂存及原生 HTTPS 下载、长指令/日志分页、断流与重启续接、长通知分段与幂等、线程发现与本地用量汇总、持久化完工 outbox 重试、插件完整激活/释放生命周期，以及同回合 `steering_required` 快速追问桥接。未启用或旁路条件下，ChatGPT Dot 事件继续使用普通 webhook 投递路径。
 
 
 ---
