@@ -102,7 +102,7 @@ curl -X PUT "http://127.0.0.1:23001/api/providers/plugin:alma-dot-plugin:chatgpt
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.3","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.4","toolCount":24}
 ```
 
 ### 3. 配置公网反代 / 隧道（严格路径白名单）
@@ -155,6 +155,10 @@ alma bot create "ChatGPT Dot" \
 ```
 
 ---
+
+## 0.4.4 更新说明
+
+底栏只显示当前 Dot 会话的活动。连接断开后立即停止计时，迟到的回复仍可送回原会话。等待期间显示已等待的时间，收到实际进度后再显示具体内容。
 
 ## 0.4.3 更新说明
 

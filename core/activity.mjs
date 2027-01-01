@@ -43,19 +43,16 @@ export class ActivityTracker {
   #active = new Map() // requestId -> state
   #getName
   #onStatusChange
-  #onLabelChange
   #heartbeatMs
   #disposed = false
 
   constructor({
     getDisplayName = () => 'ChatGPT Dot',
     onStatusChange = null,
-    onLabelChange = null,
     heartbeatMs = 3000,
   } = {}) {
     this.#getName = typeof getDisplayName === 'function' ? getDisplayName : () => 'ChatGPT Dot'
     this.#onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : null
-    this.#onLabelChange = typeof onLabelChange === 'function' ? onLabelChange : null
     this.#heartbeatMs = Number.isFinite(Number(heartbeatMs)) && Number(heartbeatMs) >= 500
       ? Number(heartbeatMs) : 3000
   }
@@ -85,15 +82,7 @@ export class ActivityTracker {
     this.#active.set(requestId, state)
     state.heartbeatTimer = setInterval(() => {
       if (state.closed || state.firstBody) return
-      const elapsed = Date.now() - state.startedAt
-      const prevLabel = state.label
-      if (!state.explicit) {
-        if (elapsed >= 18_000) state.label = '正在云端查资料或深度处理…'
-        else if (elapsed >= 6_000) state.label = '正在思考…'
-      }
-      if (state.label !== prevLabel && this.#onLabelChange) {
-        try { this.#onLabelChange(state.requestId, state.label) } catch {}
-      }
+      // Elapsed time alone tells us nothing about what the cloud is doing.
       this.#emitStatus()
     }, this.#heartbeatMs)
     state.heartbeatTimer.unref?.()
@@ -111,7 +100,10 @@ export class ActivityTracker {
   }
 
   markAccepted(requestId) {
-    this.update(requestId, '已收到，正在看消息…', { explicit: false })
+    const state = this.#active.get(requestId)
+    if (state && !state.explicit && !state.firstBody) {
+      this.update(requestId, '等待云端回复…', { explicit: false })
+    }
   }
 
   markToolCall({ toolName, requestId } = {}) {
@@ -120,7 +112,7 @@ export class ActivityTracker {
     let targetId = requestId && this.#active.has(requestId) ? requestId : null
     // When an unattributed helper tool (e.g. alma_thread_read) runs while exactly one
     // chat request is waiting for its reply, safely attribute the visual label only.
-    if (!targetId && this.#active.size === 1) {
+    if (requestId == null && this.#active.size === 1) {
       targetId = this.#active.keys().next().value
     }
     if (!targetId) return null
@@ -145,13 +137,18 @@ export class ActivityTracker {
     this.#emitStatus()
   }
 
-  currentSummary() {
+  currentSummary(threadId) {
     if (this.#active.size === 0) return null
-    const latest = [...this.#active.values()].at(-1)
+    // No argument is the server-wide diagnostic view. An unknown UI thread
+    // must never fall back to a different conversation or an unbound request.
+    const entries = [...this.#active.values()]
+    const matches = threadId === undefined ? entries : entries.filter(s => threadId && s.threadId === threadId)
+    const latest = matches.at(-1)
+    if (!latest) return null
     const elapsed = Date.now() - latest.startedAt
     const suffix = elapsed >= 3000 ? ` (${fmtElapsedSec(elapsed)})` : ''
     return {
-      count: this.#active.size,
+      count: matches.length,
       requestId: latest.requestId,
       threadId: latest.threadId,
       label: latest.label,

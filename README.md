@@ -102,7 +102,7 @@ Verify local loopback health:
 
 ```bash
 curl http://127.0.0.1:49725/health
-# {"ok":true,"provider":"chatgpt-dot","version":"0.4.3","toolCount":24}
+# {"ok":true,"provider":"chatgpt-dot","version":"0.4.4","toolCount":24}
 ```
 
 ### 3. Expose ONLY the Public OAuth / MCP Paths (Port 443)
@@ -159,6 +159,10 @@ alma bot create "ChatGPT Dot" \
 ```
 
 ---
+
+## What's New in 0.4.4
+
+The status bar now follows the active Dot thread. A disconnected request stops its timer immediately and can still deliver a late reply to its original thread. While waiting, the timer shows elapsed time without guessing what Dot is doing.
 
 ## What's New in 0.4.3
 

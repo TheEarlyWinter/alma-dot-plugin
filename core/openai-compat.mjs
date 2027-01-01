@@ -330,6 +330,8 @@ export class OpenAICompatServer {
     const entry = this.#pending.get(requestId)
     if (!entry || entry.status !== 'pending' || entry.detached) return false
     entry.detached = true
+    // Stop foreground UI only. The pending entry still owns any late reply.
+    this.#emitActivity('detached', { requestId, threadId: entry.thread_id })
     this.sessions.changed()
     entry.detached_at = new Date().toISOString()
     entry.disconnect_reason = reason

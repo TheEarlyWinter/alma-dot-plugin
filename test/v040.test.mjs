@@ -7,6 +7,7 @@ import { bindOrigins } from '../core/origin.mjs'
 import { cleanAlmaTurns } from '../core/chat-history.mjs'
 import { createDotServer } from '../core/server.mjs'
 import { activate, isDotChatTarget } from '../core/plugin.mjs'
+import { ActivityTracker } from '../core/activity.mjs'
 import { hashToken } from '../core/mcp-oauth.mjs'
 
 const SECRET = 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY='
@@ -134,6 +135,51 @@ test('v0.4.0 P0: live activity tracker broadcasts local MCP tool calls via statu
   assert.doesNotMatch(sse, /"alma_status"/, 'SSE must not carry the removed alma_status delta')
   assert.equal(withProgressCalls, 0, 'ActivityTracker must NEVER invoke context.ui.withProgress')
   assert.equal(notifications.length, 0, 'needs_input / progress must NEVER trigger showNotification popups')
+})
+
+test('disconnect stops the status timer without losing a late reply to its original thread', async (t) => {
+  const dir = await makeTempDir()
+  const notices = []
+  const server = await createDotServer({
+    port: 0, statePath: path.join(dir, 'state.json'), watch: false,
+    baseUrl: 'https://dot.example.com', instantAck: true, quickFollowUpSeconds: 0,
+    webhookTransport: async () => ({ ok: true, status: 204, body: '' }),
+    runner: async (args) => {
+      if (args[0] === 'thread' && args[1] === 'notify') notices.push(args)
+      return { stdout: 'Notice added to thread thread_old (message delivered)', code: 0 }
+    },
+  })
+  await server.listen()
+  registerCleanup(t, dir, server)
+  const token = await seedAuth(server)
+  const controller = new AbortController()
+  const res = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
+    method: 'POST', signal: controller.signal,
+    headers: { authorization: `Bearer ${server.localApiKey}`, 'content-type': 'application/json', 'x-alma-thread-id': 'thread_old' },
+    body: JSON.stringify({ model: 'dot', stream: true, messages: [{ role: 'user', content: 'hello' }] }),
+  })
+  assert.equal(res.status, 200)
+  const { requestId } = server.activity.currentSummary()
+  controller.abort()
+  await waitFor(() => server.compat.readInbox().some(x => x.request_id === requestId && x.detached))
+  assert.equal(server.activity.currentSummary(), null)
+  await callMcpTool(server, token, 'dot_progress', { request_id: requestId, text: 'still working' })
+  assert.equal(server.activity.currentSummary(), null)
+  const reply = await callMcpTool(server, token, 'dot_reply', { request_id: requestId, text: 'late answer' })
+  assert.equal(reply.delivered, true)
+  assert.deepEqual(notices, [['thread', 'notify', 'thread_old', 'late answer']])
+})
+
+test('a stale tool call cannot relabel a different live request', (t) => {
+  const activity = new ActivityTracker()
+  t.after(() => activity.dispose())
+  activity.start('new', { threadId: 'thread_new' })
+  activity.markAccepted('new')
+  assert.equal(activity.markToolCall({ toolName: 'dot_read_inbox', requestId: 'old' }), null)
+  assert.equal(activity.currentSummary().label, '等待云端回复…')
+  activity.update('new', 'real progress')
+  activity.markAccepted('new')
+  assert.equal(activity.currentSummary().label, 'real progress')
 })
 
 test('v0.4.0 P0: detached zombie TTL prunes stale unanswered requests while keeping fresh ones and deliveries', async (t) => {
@@ -421,6 +467,31 @@ test('v0.4.2 UI visibility & 0 popups: status bar and toolbar button show ONLY i
   harness.emit('thread.activated', { threadId: 'thread_dot_host_split', title: 'Dot Split', providerId: 'plugin', model: 'alma-dot-plugin:chatgpt-dot:dot' })
   assert.equal(harness.status.visible, true, 'real Alma thread.activated split payload must show status bar immediately')
   assert.equal(harness.toolbar.visible, true, 'real Alma thread.activated split payload must show toolbar button immediately')
+
+  const dot = (threadId) => harness.emit('thread.activated', { threadId, model: 'plugin:alma-dot-plugin:chatgpt-dot:dot' })
+  const { activity } = handle.server
+  const idle = harness.status.text
+  activity.start('old', { threadId: 'thread_dot_host_split' })
+  activity.update('old', 'older thread')
+  dot('thread_dot_2')
+  assert.equal(harness.status.text, idle)
+  assert.doesNotMatch(harness.status.tooltip, /older thread/)
+  activity.start('new', { threadId: 'thread_dot_2' })
+  activity.update('new', 'new thread')
+  dot('thread_dot_host_split')
+  assert.match(harness.status.text, /older thread/)
+  dot('thread_dot_2')
+  assert.match(harness.status.text, /new thread/)
+  activity.finish('new')
+  assert.equal(harness.status.text, idle)
+  activity.start('unbound')
+  assert.equal(harness.status.text, idle)
+  dot('thread_dot_host_split')
+  assert.match(harness.status.text, /older thread/)
+  dot(undefined)
+  assert.equal(harness.status.text, idle)
+  activity.finish('unbound')
+  activity.finish('old')
 
   harness.emit('thread.activated', { threadId: 'thread_other_plugin', title: 'Other Plugin', providerId: 'plugin', model: 'other-plugin:foo:bar' })
   assert.equal(harness.status.visible, false, 'other plugin thread.activated split payload must hide status bar')

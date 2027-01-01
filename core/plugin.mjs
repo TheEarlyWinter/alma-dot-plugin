@@ -76,7 +76,7 @@ export function subscriptionStatus(records, now = Date.now()) {
   return { label, details: routes.map(r => r.detail).join(' ｜ '), alerts }
 }
 
-export function monitorSubscriptions({ server, status, logger, now = Date.now, intervalMs = 60000 }) {
+export function monitorSubscriptions({ server, status, logger, getActiveThreadId = () => null, now = Date.now, intervalMs = 60000 }) {
   let stopped = false, inFlight, lastText, latestSummary = null
   const baseLabel = (summary) => {
     const name = server.getDisplayName?.() || 'Dot'
@@ -85,7 +85,7 @@ export function monitorSubscriptions({ server, status, logger, now = Date.now, i
   }
   function renderStatus() {
     if (stopped || !latestSummary) return
-    const live = server.activity?.currentSummary?.()
+    const live = server.activity?.currentSummary?.(getActiveThreadId() || null)
     if (live) {
       status.text = live.text
       status.tooltip = `AlmaDot · 127.0.0.1:${server.port}\n${live.label}\n${latestSummary.details}`
@@ -99,7 +99,7 @@ export function monitorSubscriptions({ server, status, logger, now = Date.now, i
     if (stopped) return
     const summary = subscriptionStatus(records, now())
     latestSummary = summary
-    if (lastText !== summary.details || !server.activity?.currentSummary?.()) {
+    if (lastText !== summary.details || !server.activity?.currentSummary?.(getActiveThreadId() || null)) {
       renderStatus()
       lastText = summary.details
     }
@@ -194,12 +194,12 @@ export async function activate(context) {
   // createToolbarButton starts visible:true in Alma host; explicitly hide until a Dot chat is active.
   toolbarBtn?.hide?.()
 
-  const monitor = monitorSubscriptions({ server, status, logger: context.logger })
+  let activeThreadId = null
+  const monitor = monitorSubscriptions({ server, status, logger: context.logger, getActiveThreadId: () => activeThreadId })
   monitorRef = monitor
   await monitor.refresh()
 
   let visibilitySeq = 0
-  let activeThreadId = null
   const applyDotUiVisibility = (visible) => {
     if (disposed) return
     if (visible) {
@@ -215,7 +215,7 @@ export async function activate(context) {
     if (disposed) return
     const threadId = typeof input?.threadId === 'string' && input.threadId ? input.threadId : null
     if (requireActiveMatch && (!activeThreadId || !threadId || threadId !== activeThreadId)) return
-    if (trackThread && threadId) activeThreadId = threadId
+    if (trackThread) activeThreadId = threadId
     const hasModel = typeof input?.model === 'string' && input.model.trim().length > 0
     const hasProvider = typeof input?.providerId === 'string' && input.providerId.trim().length > 0
     if (hasModel || hasProvider) {
@@ -225,8 +225,8 @@ export async function activate(context) {
     }
     if (requireActiveMatch) return
     const seq = ++visibilitySeq
+    applyDotUiVisibility(false)
     if (!threadId || typeof context.chat?.getThread !== 'function') {
-      applyDotUiVisibility(false)
       return
     }
     void Promise.resolve()
